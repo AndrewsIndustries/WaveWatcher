@@ -32,6 +32,12 @@ idf.py -C firmware\esp32_s3_n16r8 build
 idf.py -C firmware\esp32_s3_n16r8 flash monitor
 ```
 
+## GitHub Actions
+
+The CI workflow runs dashboard tests and builds the ESP32-S3 firmware on pushes
+to `main`, pull requests, or a manual dispatch. Firmware CI uses the
+credential-free example configuration and does not flash a physical device.
+
 ## Desktop dashboard and tablet app
 
 The Python dashboard server has no third-party packages. On Windows, run this

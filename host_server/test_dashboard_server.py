@@ -56,6 +56,11 @@ class DashboardServerTests(unittest.TestCase):
             ("/", "text/html"),
             ("/dashboard.css", "text/css"),
             ("/dashboard.js", "text/javascript"),
+            ("/manifest.webmanifest", "application/manifest+json"),
+            ("/service-worker.js", "text/javascript"),
+            ("/icons/apple-touch-icon.png", "image/png"),
+            ("/icons/wavewatcher-192.png", "image/png"),
+            ("/icons/wavewatcher-512.png", "image/png"),
         ):
             with self.subTest(path=path):
                 with urllib.request.urlopen(f"{self.base_url}{path}", timeout=2) as response:
