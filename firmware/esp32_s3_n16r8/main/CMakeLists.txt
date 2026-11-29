@@ -3,6 +3,7 @@ idf_component_register(
         "app_main.cpp"
         "csi_radar.c"
         "hub_settings.c"
+        "hub_bluetooth.c"
         "wifi_bridge.c"
         "node_coordinator.c"
         "setup_portal.c"

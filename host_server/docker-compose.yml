@@ -5,6 +5,17 @@ services:
     restart: unless-stopped
     ports:
       - "3000:3000"
+      - "3443:3443"
+    environment:
+      WAVEWATCHER_TLS_CERT: /run/certs/dashboard-chain.pem
+      WAVEWATCHER_TLS_KEY: /run/certs/dashboard-key.pem
+      WAVEWATCHER_NODE_TOKENS_FILE: /run/node_tokens.json
+      WAVEWATCHER_DB_PATH: /data/telemetry.sqlite3
+      WAVEWATCHER_RETENTION_DAYS: "30"
+    volumes:
+      - "${LOCALAPPDATA:?Set LOCALAPPDATA}/WaveWatcher/certs:/run/certs:ro"
+      - "${LOCALAPPDATA:?Set LOCALAPPDATA}/WaveWatcher/node_tokens.json:/run/node_tokens.json:ro"
+      - "${LOCALAPPDATA:?Set LOCALAPPDATA}/WaveWatcher/data:/data"
 
   mediamtx:
     image: bluenviron/mediamtx:latest

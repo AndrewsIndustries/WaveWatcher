@@ -8,6 +8,7 @@
 #include "hub_config.h"
 #include "hub_settings.h"
 #include "setup_portal.h"
+#include "hub_discovery.h"
 
 static const char *TAG = "WIFI_BRIDGE";
 static const hub_settings_t *s_settings;
@@ -76,4 +77,22 @@ void wifi_bridge_init(void)
         ESP_LOGI(TAG, "Setup network: %s", s_settings->ap_ssid);
     }
     ESP_ERROR_CHECK(setup_portal_start());
+}
+
+size_t wifi_bridge_copy_ap_clients(
+    hub_observed_device_t *devices,
+    size_t capacity)
+{
+    if (!devices || capacity == 0) return 0;
+    wifi_sta_list_t stations = {0};
+    if (esp_wifi_ap_get_sta_list(&stations) != ESP_OK) return 0;
+
+    size_t station_count = stations.num > 0 ? (size_t)stations.num : 0;
+    size_t copy_count = station_count < capacity ? station_count : capacity;
+    for (size_t index = 0; index < copy_count; ++index) {
+        memset(&devices[index], 0, sizeof(devices[index]));
+        memcpy(devices[index].address, stations.sta[index].mac, 6);
+        devices[index].rssi = stations.sta[index].rssi;
+    }
+    return copy_count;
 }

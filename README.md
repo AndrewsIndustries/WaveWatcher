@@ -1,7 +1,8 @@
-# WaveWatcher
+# WaveWatcherHub
 
-WaveWatcher is an ESP32-S3 edge hub with a local Wi-Fi setup page, CSI capture,
-and optional host-side processing.
+WaveWatcherHub is an ESP32-S3 Node 1 with a Wi-Fi AP+STA/NAPT bridge, local
+Wi-Fi setup page, passive Wi-Fi CSI capture, a host dashboard, and Bluetooth
+status/control.
 
 ## Configure the firmware
 
@@ -47,12 +48,13 @@ once from the project root in PowerShell:
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\host_server\scripts\create_windows_shortcuts.ps1
 ```
 
-This adds **WaveWatcher** and **WaveWatcher Stop** icons to your desktop. Click
-**WaveWatcher** to start the dashboard server and open it. First launch creates
-a private HTTPS certificate, trusts its local CA for the current Windows user,
-and places the public certificate `WaveWatcher-Local-CA.cer` on your desktop.
-The server's private key stays in `%LOCALAPPDATA%\WaveWatcher\certs`; never
-share `dashboard-key.pem`.
+This adds **WaveWatcherHub** and **WaveWatcherHub Stop** icons to your desktop.
+Click **WaveWatcherHub** to start the dashboard server and open it. First
+launch creates a private HTTPS certificate, trusts its local CA for the current
+Windows user, and places the public certificate `WaveWatcher-Local-CA.cer` on
+your desktop. For compatibility with existing installs, the server's private
+key remains in `%LOCALAPPDATA%\WaveWatcher\certs`; never share
+`dashboard-key.pem`.
 
 Keep the host computer running and on the same home network as the ESP32 and
 tablet. Reserve the host's LAN IP in your router. Use the `https://<host-lan-ip>:3443/`
@@ -83,10 +85,57 @@ Install that same public `.cer` on each tablet that should trust the dashboard.
 The app's dashboard shell works offline; live telemetry requires the host
 server and network.
 
+### Pairing telemetry nodes
+
+The production dashboard accepts telemetry only over HTTPS from node IDs with
+matching credentials. Generate a unique token for each node:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass `
+  -File .\host_server\scripts\pair_node.ps1 `
+  -NodeId wavewatcherhub-node-1
+```
+
+The script saves the node ID and token to
+`%LOCALAPPDATA%\WaveWatcher\node_tokens.json` and prints the token once.
+Keep this output private.
+
+The server starts in read-only mode if there are no
+paired-node credentials. Each receiver must use the same token and trust the
+dashboard's local CA certificate. Configure its ignored local `hub_config.h`
+with the matching `HUB_NODE_TOKEN`, `HUB_INGEST_ROOT_CA_PEM`, and an HTTPS
+`HOST_CSI_INGEST_URL` ending in `/api/ingest/csi/batch`; then build and flash
+that receiver. The example configuration intentionally contains no token or
+private certificate. The dashboard's browser-only receiver approval control
+is a display preference, not the pairing mechanism.
+
+### ESP-NOW sensor-node protocol
+
+The hub forwards structurally valid ESP-NOW sensor packets; the HTTPS host
+checks each sender's paired token before storing or displaying measurements.
+Pair every sensor node with a unique ID and token using the pairing script
+above. Packets use this bounded binary format, with integer fields little
+endian:
+
+- Header: ASCII `WWH1`, version `1`, node-ID byte length, 32-byte zero-padded
+  ASCII node ID, 32-bit sequence number, and reading count (1–8).
+- Each reading: 8-bit sensor type, 8-bit unit, signed 32-bit value in
+  thousandths. Types are temperature (1), humidity (2), pressure (3),
+  illuminance (4), and motion (5); units are raw (0), Celsius (1), percent RH
+  (2), hPa (3), lux (4), and boolean (5).
+- Trailer: first 16 bytes of HMAC-SHA256 over the six source-MAC bytes followed
+  by the header and readings, keyed by the sender's UTF-8 pairing token.
+
+The host rejects invalid signatures and replayed sequence numbers, and stores
+only the authenticated readings. The ESP-NOW radio packet is not encrypted by
+this application protocol, so nearby receivers may observe its contents.
+This protocol transports sensor measurements; it does not make unrelated
+Wi-Fi devices compatible nodes or report their private traffic.
+
 ## Device Wi-Fi setup and telemetry
 
 Use the dashboard's **Configure Wi-Fi** link, or connect the tablet to the
-ESP32's **WaveWatcher setup Wi-Fi** and open `http://192.168.4.1/`. Enter the
+ESP32's setup Wi-Fi and open `http://192.168.4.1/`. Enter the
 2.4 GHz home network name and password. The network names are shown, but saved
 passwords are not; leave a password blank to keep it. To join an open Wi-Fi
 network, choose **Use no password**. To disable the uplink, clear the home
@@ -94,26 +143,83 @@ network name. Saving restarts the ESP32. On first boot, its generated setup
 network password appears in the ESP32 serial monitor.
 
 The dashboard displays RSSI, variance, CSI subcarrier amplitudes, receiver
-status, and recent frames. The firmware's ingest URL lives in your ignored local
-`firmware/esp32_s3_n16r8/main/hub_config.h`. Set `HOST_CSI_INGEST_URL` to
-`http://<host-lan-ip>:3000/api/ingest/csi`, then rebuild and flash. The ESP32
-must be on the home network to send telemetry; setup-AP-only mode is for
-configuration. If the host's IP changes, update the local URL and flash again.
+status and reported capture counters, recent frames, a 2D waterfall of the last 120 CSI frames, and a
+perspective 3D surface for the most recently active receiver. It also learns a
+short robust local baseline for each observed transmitter and flags unusually
+high CSI variation after eight baseline samples. The dashboard reports sample
+coverage during warm-up; this bounded statistical check runs on the dashboard
+host, uses no cloud AI, does not identify the cause of a change, and never
+modifies device settings or firmware. The waterfall uses time top-to-bottom
+and subcarrier index left-to-right; the 3D surface uses amplitude as height and
+color. These views visualize received measurements, not physical device
+locations. Telemetry is stored in a local SQLite database. Set
+`WAVEWATCHER_RETENTION_DAYS` to change the default 30-day retention or
+`WAVEWATCHER_DB_PATH` to choose another local database file. The ESP32 must be
+on the home network to send telemetry; setup-AP-only mode is for configuration.
+If the host's IP or certificate changes, update the receiver configuration and
+re-provision its trusted CA before rebuilding/flashing.
+
+### Discovery and Bluetooth limits
+
+The Wi-Fi transmitter list is passive: it contains transmitters from Wi-Fi
+frames for which the ESP32 actually produced CSI. The ESP32-S3 has one 2.4-GHz
+radio shared by its AP+STA bridge, so it listens on the active channel and
+cannot observe every channel or every over-the-air transmission. Packets must
+reach the receiver and be supported by the CSI driver. This is not a complete
+inventory of every Wi-Fi client and does not detect devices from radio energy
+alone. CSI data provides a transmitter MAC, not a phone or computer hostname;
+randomized MAC addresses are not reliable device identities.
+
+The additional device tables contain actual BLE advertisement names and
+clients currently associated to the WaveWatcherHub access point when the
+receiver reports them. BLE names are only present when broadcast; Wi-Fi clients
+connected directly to the hub are shown by MAC and RSSI. Neither table
+represents every device on the upstream home Wi-Fi network.
+
+Ordinary Wi-Fi devices are observations, not active sensor nodes. A device can
+become a telemetry receiver only by running compatible, opt-in node software
+or firmware that sends the dashboard's authenticated CSI batch format. Nodes
+without a matching token are rejected. The receiver approval selector only
+flags IDs in that browser; it is not pairing or server-side access control.
+The hub validates the ESP-NOW packet structure and forwards bounded batches;
+the HTTPS host verifies each sensor node's HMAC and sequence number before
+showing its readings. Compatible nodes must implement the documented
+ESP-NOW sensor-node protocol and be paired separately.
+
+Bluetooth exposes a status and role-control GATT service and can passively
+count up to 32 distinct BLE advertiser addresses on the hub. Advertised names
+and RSSI are included when the firmware reports discovery metadata.
+Bluetooth role selection does not configure Wi-Fi credentials. Browser
+Bluetooth controls require Web Bluetooth support (typically Chrome on Android
+or desktop Chromium); Safari on iPad does not support this flow.
 
 ```powershell
 idf.py -C firmware\esp32_s3_n16r8 build
 idf.py -C firmware\esp32_s3_n16r8 -p COM6 flash monitor
 ```
 
-Recent frames are held in memory and reset when the dashboard restarts. The
-dashboard reports CSI measurements, not 3D positions; position estimates and
-CSI start/stop controls are not implemented. The ingest endpoint has no
-authentication. Keep ports 3000 and 3443 on a trusted LAN and do not forward
-them to the internet.
+Stored telemetry survives dashboard restarts and is pruned according to the
+retention setting. The dashboard reports CSI measurements, not 3D positions;
+position estimates and CSI start/stop controls are not implemented. A physical
+3D map needs multiple spatially separated receivers and calibration data,
+which the current telemetry does not provide. The inactive centroid prototype
+has been removed rather than presented as a real location estimate. Wider
+channel coverage requires dedicated additional receivers and still only
+reports transmissions those receivers actually receive. Telemetry ingestion
+and dashboard state require HTTPS and paired-node tokens; do not forward
+dashboard ports to the internet.
+
+The BLE build uses a larger single-app partition table than earlier firmware.
+Flashing a build with this partition layout also updates the partition table;
+the device has no OTA update path, so keep power connected during flashing.
 
 For Linux or manual startup, run `python3 host_server/dashboard_server.py`.
-Configure `WAVEWATCHER_TLS_CERT` and `WAVEWATCHER_TLS_KEY` for the HTTPS PWA
-listener. The Compose configurations expose the ingestion/dashboard HTTP
-service on port 3000; configure trusted TLS separately before tablet PWA
-installation. `host_server` also contains Windows scripts; `linux_host` has
-Linux service and udev examples with machine-specific paths to review.
+Configure `WAVEWATCHER_TLS_CERT`, `WAVEWATCHER_TLS_KEY`, and
+`WAVEWATCHER_NODE_TOKENS_FILE` before enabling telemetry. The default token-file
+path is `%LOCALAPPDATA%\WaveWatcher\node_tokens.json` on Windows and
+`~/.config/WaveWatcher/node_tokens.json` on Linux. HTTP port 3000 does not serve
+dashboard state or accept telemetry; use HTTPS port 3443. The Compose files
+mount the certificate, token file, and persistent database directory and
+require those host files/paths to exist. `host_server` also contains Windows
+scripts; `linux_host` has Linux service and udev examples with machine-specific
+paths to review.

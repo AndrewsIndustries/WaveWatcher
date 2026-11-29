@@ -1,15 +1,24 @@
+import hmac
 import json
+import sqlite3
+import struct
+import tempfile
 import threading
 import unittest
 import urllib.error
 import urllib.request
+from pathlib import Path
 
-from host_server.dashboard_server import DashboardServer
+from host_server.dashboard_server import (
+    DashboardServer,
+    FrameStore,
+    validate_espnow_packets,
+)
 
 
 def sample_frame():
     return {
-        "rx_node_id": "wavewatcher-esp32-s3",
+        "rx_node_id": "wavewatcherhub-node-1",
         "tx_mac": "AA:BB:CC:DD:EE:FF",
         "timestamp_us": 123456789,
         "rssi": -48,
@@ -17,6 +26,28 @@ def sample_frame():
         "variance": 3.25,
         "subcarriers": [float(index) for index in range(96)],
     }
+
+
+def signed_espnow_packet(node_id, token, source_mac, sequence, readings):
+    node_id_bytes = node_id.encode("ascii")
+    packet = bytearray(
+        struct.pack(
+            "<4sBB32sIB",
+            b"WWH1",
+            1,
+            len(node_id_bytes),
+            node_id_bytes.ljust(32, b"\0"),
+            sequence,
+            len(readings),
+        )
+    )
+    for sensor_type, unit, value_milli in readings:
+        packet.extend(struct.pack("<BBi", sensor_type, unit, value_milli))
+    source_mac_bytes = bytes.fromhex(source_mac.replace(":", ""))
+    packet.extend(
+        hmac.new(token.encode(), source_mac_bytes + packet, "sha256").digest()[:16]
+    )
+    return packet.hex()
 
 
 class DashboardServerTests(unittest.TestCase):
@@ -48,8 +79,385 @@ class DashboardServerTests(unittest.TestCase):
             state = json.load(response)
         self.assertEqual(state["status"], "live")
         self.assertEqual(state["frames_total"], 1)
-        self.assertEqual(state["latest"]["rx_node_id"], "wavewatcher-esp32-s3")
+        self.assertEqual(state["latest"]["rx_node_id"], "wavewatcherhub-node-1")
         self.assertEqual(len(state["latest"]["subcarriers"]), 96)
+        self.assertEqual(state["ble_devices"], [])
+        self.assertEqual(state["ap_clients"], [])
+        self.assertIsNone(state["capture_stats"][0]["callbacks"])
+        self.assertEqual(state["capture_stats"][0]["server_accepted"], 1)
+        self.assertEqual(len(state["waterfall"]), 1)
+        self.assertEqual(
+            state["waterfall"][0]["subcarriers"],
+            state["latest"]["subcarriers"],
+        )
+        source = state["observed_sources"][0]
+        self.assertEqual(source["tx_mac"], "AA:BB:CC:DD:EE:FF")
+        self.assertEqual(source["frames_observed"], 1)
+        self.assertEqual(source["rssi"], -48)
+        self.assertEqual(source["last_received_at"], state["last_received_at"])
+        self.assertEqual(source["status"], "learning")
+        self.assertEqual(source["baseline_frames"], 0)
+
+    def test_groups_observed_wifi_frames_by_transmitter(self):
+        first = sample_frame()
+        second = {**sample_frame(), "tx_mac": "11:22:33:44:55:66", "rssi": -42}
+        repeated = {**sample_frame(), "rssi": -51}
+        for frame in (first, second, repeated):
+            self.server.frame_store.add(frame)
+
+        state = self.server.frame_store.snapshot()
+
+        self.assertEqual(
+            [
+                (source["tx_mac"], source["frames_observed"], source["rssi"])
+                for source in state["observed_sources"]
+            ],
+            [
+                ("11:22:33:44:55:66", 1, -42),
+                ("AA:BB:CC:DD:EE:FF", 2, -51),
+            ],
+        )
+        self.assertTrue(
+            all(source["last_received_at"] for source in state["observed_sources"])
+        )
+
+    def test_learns_source_baseline_and_flags_large_variation_change(self):
+        for index, variance in enumerate([2.0] * 8 + [20.0]):
+            self.server.frame_store.add(
+                {**sample_frame(), "timestamp_us": 123456789 + index, "variance": variance}
+            )
+
+        state = self.server.frame_store.snapshot()
+        source = state["observed_sources"][0]
+
+        self.assertEqual(source["status"], "change")
+        self.assertEqual(source["baseline_frames"], 8)
+        self.assertIn("above this source's recent baseline", source["recommendation"])
+        self.assertEqual(state["insights"]["status"], "change")
+
+    def test_source_name_is_optional_and_displayable(self):
+        self.server.frame_store.add({**sample_frame(), "tx_name": "sensor-node"})
+
+        source = self.server.frame_store.snapshot()["observed_sources"][0]
+
+        self.assertEqual(source["tx_name"], "sensor-node")
+
+    def test_batch_ingest_requires_paired_token_and_records_capture_counters(self):
+        token = "a" * 64
+        server = DashboardServer(
+            ("127.0.0.1", 0),
+            node_tokens={"wavewatcherhub-node-1": token},
+            require_auth=True,
+        )
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        endpoint = f"http://127.0.0.1:{server.server_port}/api/ingest/csi/batch"
+        capture_stats = {
+            "boot_id": "1234ABCD",
+            "callbacks": 20,
+            "queue_drops": 2,
+            "rate_limited": 3,
+            "http_attempts": 2,
+            "http_failures": 1,
+            "http_accepted_frames": 8,
+        }
+        payload = {
+            "frames": [
+                sample_frame(),
+                {**sample_frame(), "timestamp_us": 123456790},
+            ],
+            "capture_stats": capture_stats,
+        }
+        body = json.dumps(payload).encode("utf-8")
+        try:
+            unauthorized = urllib.request.Request(
+                endpoint,
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as context:
+                urllib.request.urlopen(unauthorized, timeout=2)
+            self.assertEqual(context.exception.code, 401)
+            context.exception.close()
+
+            authorized = urllib.request.Request(
+                endpoint,
+                data=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {token}",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(authorized, timeout=2) as response:
+                result = json.load(response)
+            self.assertEqual(result["accepted"], 2)
+            state = server.frame_store.snapshot()
+            self.assertEqual(state["frames_total"], 2)
+            self.assertEqual(state["capture_stats"][0]["queue_drops"], 2)
+            self.assertEqual(state["capture_stats"][0]["server_accepted"], 2)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_paired_telemetry_rejects_plain_http(self):
+        token = "b" * 64
+        server = DashboardServer(
+            ("127.0.0.1", 0),
+            node_tokens={"wavewatcherhub-node-1": token},
+            require_auth=True,
+            require_tls_for_ingest=True,
+        )
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        frame = sample_frame()
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{server.server_port}/api/ingest/csi",
+            data=json.dumps(frame).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {token}",
+            },
+            method="POST",
+        )
+        try:
+            with self.assertRaises(urllib.error.HTTPError) as context:
+                urllib.request.urlopen(request, timeout=2)
+            self.assertEqual(context.exception.code, 403)
+            context.exception.close()
+            self.assertEqual(server.frame_store.snapshot()["frames_total"], 0)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_frame_store_restores_persisted_history(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database_path = Path(directory) / "telemetry.sqlite3"
+            first_store = FrameStore(database_path)
+            first_store.add(sample_frame())
+            first_store.close()
+
+            restored_store = FrameStore(database_path)
+            state = restored_store.snapshot()
+            self.assertEqual(state["frames_total"], 1)
+            self.assertEqual(state["latest"]["tx_mac"], "AA:BB:CC:DD:EE:FF")
+            self.assertEqual(state["status"], "waiting")
+            restored_store.close()
+
+    def test_batch_ingest_exposes_only_reported_discovery_devices(self):
+        frame = sample_frame()
+        payload = {
+            "frames": [frame],
+            "discovery": {
+                "ble_devices": [
+                    {"address": "11:22:33:44:55:66", "name": "BLE sensor", "rssi": -61}
+                ],
+                "ap_clients": [
+                    {"address": "AA:BB:CC:DD:EE:01", "rssi": -44}
+                ],
+            },
+        }
+        request = urllib.request.Request(
+            f"{self.base_url}/api/ingest/csi/batch",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=2) as response:
+            self.assertEqual(response.status, 202)
+        with urllib.request.urlopen(f"{self.base_url}/api/state", timeout=2) as response:
+            state = json.load(response)
+
+        self.assertEqual(state["ble_devices"][0]["name"], "BLE sensor")
+        self.assertEqual(
+            state["ap_clients"][0]["address"],
+            "AA:BB:CC:DD:EE:01",
+        )
+
+    def test_signed_espnow_sensor_packets_are_paired_and_replay_protected(self):
+        gateway_token = "g" * 64
+        sensor_token = "s" * 64
+        server = DashboardServer(
+            ("127.0.0.1", 0),
+            node_tokens={
+                "wavewatcherhub-node-1": gateway_token,
+                "sensor-node-7": sensor_token,
+            },
+            require_auth=True,
+        )
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        endpoint = f"http://127.0.0.1:{server.server_port}/api/ingest/csi/batch"
+        packet = signed_espnow_packet(
+            "sensor-node-7",
+            sensor_token,
+            "11:22:33:44:55:66",
+            1,
+            [(1, 1, 21500), (2, 2, 48250)],
+        )
+        payload = {
+            "gateway_node_id": "wavewatcherhub-node-1",
+            "frames": [],
+            "espnow_packets": [
+                {
+                    "source_mac": "11:22:33:44:55:66",
+                    "packet_hex": packet,
+                }
+            ],
+        }
+
+        def send_batch(packet_hex):
+            body = json.dumps(
+                {
+                    **payload,
+                    "espnow_packets": [
+                        {
+                            "source_mac": "11:22:33:44:55:66",
+                            "packet_hex": packet_hex,
+                        }
+                    ],
+                }
+            ).encode("utf-8")
+            request = urllib.request.Request(
+                endpoint,
+                data=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {gateway_token}",
+                },
+                method="POST",
+            )
+            return urllib.request.urlopen(request, timeout=2)
+
+        try:
+            with send_batch(packet) as response:
+                first_result = json.load(response)
+            self.assertEqual(first_result["accepted"], 0)
+            self.assertEqual(first_result["sensor_accepted"], 1)
+
+            with send_batch(packet) as response:
+                replay_result = json.load(response)
+            self.assertEqual(replay_result["sensor_accepted"], 0)
+            self.assertEqual(replay_result["sensor_rejected"], 1)
+
+            with self.assertRaises(urllib.error.HTTPError) as context:
+                send_batch(packet[:-2] + "00")
+            self.assertEqual(context.exception.code, 400)
+            context.exception.close()
+
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{server.server_port}/api/state", timeout=2
+            ) as response:
+                state = json.load(response)
+            self.assertEqual(len(state["sensor_readings"]), 2)
+            self.assertEqual(state["sensor_readings"][0]["value_milli"], 21500)
+            self.assertEqual(state["sensor_readings"][1]["unit"], "%RH")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_sensor_readings_and_replay_sequence_survive_restart(self):
+        token = "n" * 64
+        envelope = {
+            "source_mac": "22:33:44:55:66:77",
+            "packet_hex": signed_espnow_packet(
+                "sensor-node-8",
+                token,
+                "22:33:44:55:66:77",
+                17,
+                [(3, 3, 101325)],
+            ),
+        }
+        packets = validate_espnow_packets([envelope], {"sensor-node-8": token})
+
+        with tempfile.TemporaryDirectory() as directory:
+            database_path = Path(directory) / "telemetry.sqlite3"
+            first_store = FrameStore(database_path)
+            self.assertEqual(
+                first_store.add_many(
+                    [],
+                    sensor_packets=packets,
+                    gateway_node_id="wavewatcherhub-node-1",
+                ),
+                ([], 1, 0),
+            )
+            first_store.close()
+
+            restored_store = FrameStore(database_path)
+            self.assertEqual(restored_store.sensor_readings()[0]["value_milli"], 101325)
+            self.assertEqual(
+                restored_store.add_many(
+                    [],
+                    sensor_packets=packets,
+                    gateway_node_id="wavewatcherhub-node-1",
+                ),
+                ([], 0, 1),
+            )
+            restored_store.close()
+
+    def test_existing_database_migrates_capture_stats_for_espnow_drops(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database_path = Path(directory) / "telemetry.sqlite3"
+            connection = sqlite3.connect(database_path)
+            connection.execute(
+                "CREATE TABLE telemetry_frames ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "received_at TEXT NOT NULL, payload TEXT NOT NULL)"
+            )
+            connection.execute(
+                "CREATE TABLE node_capture_stats ("
+                "node_id TEXT PRIMARY KEY, boot_id TEXT NOT NULL, "
+                "callbacks INTEGER, queue_drops INTEGER, rate_limited INTEGER, "
+                "http_attempts INTEGER, http_failures INTEGER, "
+                "http_accepted_frames INTEGER, server_accepted INTEGER NOT NULL, "
+                "updated_at TEXT NOT NULL)"
+            )
+            connection.commit()
+            connection.close()
+
+            store = FrameStore(database_path)
+            columns = {
+                row[1]
+                for row in store._database.execute(
+                    "PRAGMA table_info(node_capture_stats)"
+                )
+            }
+            self.assertIn("espnow_queue_drops", columns)
+            store.close()
+
+    def test_rejects_control_characters_in_source_name(self):
+        frame = {**sample_frame(), "tx_name": "bad\nname"}
+        request = urllib.request.Request(
+            f"{self.base_url}/api/ingest/csi",
+            data=json.dumps(frame).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as context:
+            urllib.request.urlopen(request, timeout=2)
+        self.assertEqual(context.exception.code, 400)
+        context.exception.close()
+
+    def test_waterfall_is_bounded_to_latest_receiver_frames(self):
+        for index in range(125):
+            frame = {
+                **sample_frame(),
+                "rx_node_id": "receiver-a",
+                "subcarriers": [float(index)] * 96,
+            }
+            self.server.frame_store.add(frame)
+        self.server.frame_store.add(
+            {**sample_frame(), "rx_node_id": "receiver-b"}
+        )
+
+        waterfall = self.server.frame_store.snapshot()["waterfall"]
+
+        self.assertEqual(len(waterfall), 1)
+        self.assertEqual(waterfall[0]["subcarriers"], sample_frame()["subcarriers"])
 
     def test_serves_dashboard_assets(self):
         for path, content_type in (

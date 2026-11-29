@@ -6,10 +6,10 @@
   <meta name="theme-color" content="#101820">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <meta name="apple-mobile-web-app-title" content="WaveWatcher">
+  <meta name="apple-mobile-web-app-title" content="WaveWatcherHub">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
-  <title>WaveWatcher | Live CSI</title>
+  <title>WaveWatcherHub | Live CSI</title>
   <link rel="stylesheet" href="/dashboard.css">
   <script src="/dashboard.js" defer></script>
 </head>
@@ -17,9 +17,8 @@
   <main class="shell">
     <header class="topbar">
       <div>
-        <p class="eyebrow">ESP32-S3 EDGE HUB</p>
-        <h1>WaveWatcher</h1>
-        <p class="subtitle">Live Wi-Fi CSI telemetry</p>
+        <h1>WaveWatcherHub</h1>
+        <p class="subtitle">Ambient Wi-Fi sensing and sensor network</p>
       </div>
       <div class="connection">
         <span id="status-dot" class="status-dot"></span>
@@ -34,7 +33,7 @@
     <section class="setup-callout" aria-label="Device Wi-Fi configuration">
       <div>
         <p class="eyebrow">DEVICE SETUP</p>
-        <p>To change Wi-Fi, connect your phone or tablet to the WaveWatcher setup
+        <p>To change Wi-Fi, connect your phone or tablet to the WaveWatcherHub setup
           network, then open the ESP32 setup page.</p>
       </div>
       <a class="setup-button" href="http://192.168.4.1/" target="_blank" rel="noopener">
@@ -42,11 +41,129 @@
       </a>
     </section>
 
+    <section class="hub-controls" aria-label="Hub discovery and Bluetooth controls">
+      <article class="panel control-panel">
+        <div>
+          <p class="eyebrow">NODE DISCOVERY</p>
+          <h2>Nearby Wi-Fi sources</h2>
+          <p class="control-description">
+            The hub can list transmitters it actually receives compatible CSI for,
+            not every client on your Wi-Fi. Ordinary devices are observations;
+            active sensor nodes need compatible, opt-in node software.
+            Names are shown only when actual telemetry supplies them; otherwise
+            the address is shown.
+          </p>
+        </div>
+        <label class="control-field" for="discovery-mode">
+          Discovery display
+          <select id="discovery-mode">
+            <option value="observe">Show observed Wi-Fi transmitters</option>
+            <option value="compatible">Show telemetry receivers</option>
+            <option value="approve">Flag unapproved receiver IDs in this browser</option>
+          </select>
+        </label>
+      </article>
+      <article class="panel control-panel">
+        <div>
+          <p class="eyebrow">BLUETOOTH</p>
+          <h2>Connect to the hub</h2>
+          <p id="bluetooth-status" class="control-description" role="status">
+            Bluetooth connection is available in supported browsers on this device.
+          </p>
+        </div>
+        <label class="control-field" for="bluetooth-mode">
+          Bluetooth role
+          <select id="bluetooth-mode">
+            <option value="3">Connect to dashboard and discover sensor nodes</option>
+            <option value="1">Connect to dashboard only</option>
+            <option value="2">Discover sensor nodes only</option>
+          </select>
+        </label>
+        <button id="connect-bluetooth" class="connect-button" type="button">
+          Connect Bluetooth
+        </button>
+      </article>
+    </section>
+
+    <section class="insight-grid" aria-label="Local adaptive signal analysis">
+      <article class="panel insight-panel">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">LOCAL ADAPTIVE SIGNAL CHECK</p>
+            <h2>Adaptive signal analysis</h2>
+          </div>
+          <span id="adaptive-status" class="muted">Waiting for samples</span>
+        </div>
+        <p id="adaptive-recommendation" class="control-description">
+          Waiting for compatible CSI telemetry.
+        </p>
+        <p id="adaptive-confidence" class="metric-note">
+          Baseline coverage unavailable until real samples arrive.
+        </p>
+      </article>
+    </section>
+
+    <section class="capture-grid" aria-label="Measured capture diagnostics">
+      <article class="panel">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">CAPTURE DIAGNOSTICS</p>
+            <h2>Receiver quality counters</h2>
+          </div>
+        </div>
+        <p id="capture-stats-note" class="control-description">
+          Waiting for capture counters from a compatible receiver firmware.
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Receiver</th><th>Callbacks</th><th>Queue drops</th>
+                <th>Rate-limited</th><th>HTTP failures</th>
+                <th>ESP-NOW drops</th><th>Host accepted</th>
+              </tr>
+            </thead>
+            <tbody id="capture-stats-body">
+              <tr><td colspan="7" class="empty">No receiver counters reported</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+    </section>
+    <section class="capture-grid" aria-label="Authenticated ESP-NOW sensor reports">
+      <article class="panel">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">PAIRED SENSOR NODES</p>
+            <h2>ESP-NOW sensor reports</h2>
+          </div>
+          <span id="sensor-reading-count" class="muted">No reports</span>
+        </div>
+        <p class="control-description">
+          Values appear only from sensor nodes with valid paired-token signatures.
+          Readings are reported values, not inferred locations or device identities.
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Sensor node</th><th>Radio address</th><th>Sensor</th>
+                <th>Reported value</th><th>Sequence</th><th>Received</th>
+              </tr>
+            </thead>
+            <tbody id="sensor-readings-body">
+              <tr><td colspan="6" class="empty">No paired sensor readings reported</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+    </section>
+
     <section class="metrics" aria-label="Live telemetry summary">
       <article class="metric-card">
         <span class="metric-label">Frames received</span>
         <strong id="frames-total">0</strong>
-        <span class="metric-note">Since dashboard started</span>
+        <span class="metric-note">Persisted samples within retention</span>
       </article>
       <article class="metric-card">
         <span class="metric-label">Receive rate</span>
@@ -91,21 +208,72 @@
       </article>
     </section>
 
+    <section class="waterfall-grid" aria-label="Live CSI waterfall">
+      <article class="panel waterfall-panel">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">LIVE CSI HISTORY</p>
+            <h2>2D waterfall</h2>
+          </div>
+          <span id="waterfall-status" class="muted">Waiting for samples</span>
+        </div>
+        <canvas id="waterfall-chart"
+          aria-label="CSI subcarrier amplitude over time, oldest at top and newest at bottom"></canvas>
+      </article>
+    </section>
+
+    <section class="signal-map-grid" aria-label="Three-dimensional CSI signal map">
+      <article class="panel signal-map-panel">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">LIVE RADIO MEASUREMENTS</p>
+            <h2>3D live signal map</h2>
+            <p class="map-description">
+              Surface height and color show CSI amplitude over time and subcarrier.
+              This is not a physical room or device-location map.
+            </p>
+          </div>
+          <span id="signal-map-status" class="muted">Waiting for samples</span>
+        </div>
+        <canvas id="signal-map"
+          aria-label="Perspective surface of measured CSI amplitude, with time and subcarrier axes"></canvas>
+      </article>
+    </section>
+
     <section class="lower-grid">
       <article class="panel">
         <div class="panel-heading">
           <div>
             <p class="eyebrow">RECEIVERS</p>
-            <h2>Nodes</h2>
+            <h2>Telemetry receivers</h2>
           </div>
         </div>
         <div class="table-wrap">
           <table>
             <thead>
-              <tr><th>Node</th><th>Status</th><th>RSSI</th><th>Frames buffered</th></tr>
+              <tr><th>Receiver</th><th>Status</th><th>RSSI</th><th>Frames buffered</th></tr>
             </thead>
             <tbody id="nodes-body">
               <tr><td colspan="4" class="empty">Waiting for a receiver</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+      <article class="panel">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">PASSIVE CSI OBSERVATIONS</p>
+            <h2>Wi-Fi transmitters seen</h2>
+          </div>
+          <span id="source-count" class="muted">No sources</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Name / transmitter MAC</th><th>Signal check</th><th>RSSI</th><th>Frames observed</th></tr>
+            </thead>
+            <tbody id="sources-body">
+              <tr><td colspan="4" class="empty">Waiting for ambient Wi-Fi traffic</td></tr>
             </tbody>
           </table>
         </div>
@@ -124,6 +292,47 @@
             </thead>
             <tbody id="frames-body">
               <tr><td colspan="5" class="empty">Waiting for CSI frames</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+    </section>
+
+    <section class="lower-grid discovery-details" aria-label="Additional reported devices">
+      <article class="panel">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">BLUETOOTH ADVERTISING</p>
+            <h2>BLE devices heard</h2>
+          </div>
+          <span id="ble-device-count" class="muted">No reports</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Advertised name / address</th><th>RSSI</th><th>Receiver</th></tr>
+            </thead>
+            <tbody id="ble-devices-body">
+              <tr><td colspan="3" class="empty">No BLE scan results reported</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+      <article class="panel">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">HUB ACCESS POINT</p>
+            <h2>Connected Wi-Fi clients</h2>
+          </div>
+          <span id="ap-client-count" class="muted">No reports</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Client MAC</th><th>RSSI</th><th>Receiver</th></tr>
+            </thead>
+            <tbody id="ap-clients-body">
+              <tr><td colspan="3" class="empty">No access-point clients reported</td></tr>
             </tbody>
           </table>
         </div>

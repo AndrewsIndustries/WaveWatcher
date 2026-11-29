@@ -1,8 +1,12 @@
 import json
+import hmac
 import math
 import os
 import re
+import sqlite3
+import statistics
 import ssl
+import struct
 import threading
 import time
 from collections import deque
@@ -13,10 +17,18 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 
-MAX_BODY_SIZE = 16 * 1024
+MAX_BODY_SIZE = 64 * 1024
 MAX_SUBCARRIERS = 256
+MAX_BATCH_FRAMES = 16
+MAX_BATCH_ESPNOW_PACKETS = 4
+MAX_ESPNOW_PACKET_BYTES = 250
+MAX_SENSOR_READINGS = 8
 MAX_STORED_FRAMES = 1200
+MAX_STORED_SENSOR_READINGS = 2000
+MAX_WATERFALL_FRAMES = 120
 MAX_TREND_POINTS = 180
+BASELINE_MIN_FRAMES = 8
+BASELINE_WINDOW_FRAMES = 30
 LIVE_WINDOW_SECONDS = 5.0
 ONLINE_TIMEOUT_SECONDS = 5.0
 DASHBOARD_PATH = Path(__file__).with_name("dashboard.html")
@@ -46,6 +58,30 @@ STATIC_ASSETS = {
 }
 NODE_ID_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,64}\Z")
 MAC_PATTERN = re.compile(r"(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\Z")
+CAPTURE_COUNTERS = (
+    "callbacks",
+    "queue_drops",
+    "rate_limited",
+    "http_attempts",
+    "http_failures",
+    "http_accepted_frames",
+    "espnow_queue_drops",
+)
+SENSOR_TYPES = {
+    1: "temperature",
+    2: "humidity",
+    3: "pressure",
+    4: "illuminance",
+    5: "motion",
+}
+SENSOR_UNITS = {
+    0: "raw",
+    1: "C",
+    2: "%RH",
+    3: "hPa",
+    4: "lux",
+    5: "bool",
+}
 
 
 def _finite_number(value):
@@ -63,6 +99,7 @@ def validate_frame(payload):
 
     node_id = payload.get("rx_node_id")
     tx_mac = payload.get("tx_mac")
+    tx_name = payload.get("tx_name")
     timestamp_us = payload.get("timestamp_us")
     rssi = payload.get("rssi")
     noise_floor = payload.get("noise_floor")
@@ -73,6 +110,12 @@ def validate_frame(payload):
         raise ValueError("rx_node_id is invalid")
     if not isinstance(tx_mac, str) or not MAC_PATTERN.fullmatch(tx_mac):
         raise ValueError("tx_mac is invalid")
+    if tx_name is not None and (
+        not isinstance(tx_name, str)
+        or len(tx_name) > 64
+        or any(ord(character) < 32 or ord(character) == 127 for character in tx_name)
+    ):
+        raise ValueError("tx_name is invalid")
     if (
         type(timestamp_us) is not int
         or not 0 <= timestamp_us <= 9_223_372_036_854_775_807
@@ -95,7 +138,7 @@ def validate_frame(payload):
     ):
         raise ValueError("subcarriers is invalid")
 
-    return {
+    frame = {
         "rx_node_id": node_id,
         "tx_mac": tx_mac.upper(),
         "timestamp_us": timestamp_us,
@@ -104,26 +147,682 @@ def validate_frame(payload):
         "variance": float(variance),
         "subcarriers": [float(value) for value in subcarriers],
     }
+    if isinstance(tx_name, str) and tx_name.strip():
+        frame["tx_name"] = tx_name.strip()
+    return frame
+
+
+def validate_capture_stats(payload):
+    if payload is None:
+        return None
+    if not isinstance(payload, dict):
+        raise ValueError("capture_stats is invalid")
+    stats = {}
+    for key in CAPTURE_COUNTERS:
+        value = payload.get(key)
+        if key == "espnow_queue_drops" and value is None:
+            stats[key] = None
+            continue
+        if type(value) is not int or value < 0:
+            raise ValueError(f"capture_stats.{key} is invalid")
+        stats[key] = value
+    boot_id = payload.get("boot_id")
+    if not isinstance(boot_id, str) or not re.fullmatch(r"[0-9A-Fa-f]{8}", boot_id):
+        raise ValueError("capture_stats.boot_id is invalid")
+    stats["boot_id"] = boot_id.upper()
+    return stats
+
+
+def validate_discovery_devices(payload):
+    if payload is None:
+        return None
+    if not isinstance(payload, dict):
+        raise ValueError("discovery is invalid")
+
+    def validate_list(key, include_name):
+        devices = payload.get(key, [])
+        if not isinstance(devices, list) or len(devices) > 32:
+            raise ValueError(f"discovery.{key} is invalid")
+        validated = []
+        seen_addresses = set()
+        for device in devices:
+            if not isinstance(device, dict):
+                raise ValueError(f"discovery.{key} entry is invalid")
+            address = device.get("address")
+            rssi = device.get("rssi")
+            if not isinstance(address, str) or not MAC_PATTERN.fullmatch(address):
+                raise ValueError(f"discovery.{key} address is invalid")
+            address = address.upper()
+            if address in seen_addresses:
+                raise ValueError(f"discovery.{key} contains a duplicate address")
+            seen_addresses.add(address)
+            if type(rssi) is not int or not -127 <= rssi <= 0:
+                raise ValueError(f"discovery.{key} RSSI is invalid")
+            entry = {"address": address, "rssi": rssi}
+            if include_name:
+                name = device.get("name")
+                if name is not None and (
+                    not isinstance(name, str)
+                    or len(name) > 32
+                    or any(ord(character) < 32 or ord(character) == 127 for character in name)
+                ):
+                    raise ValueError(f"discovery.{key} name is invalid")
+                if isinstance(name, str) and name.strip():
+                    entry["name"] = name.strip()
+            validated.append(entry)
+        return validated
+
+    return {
+        "ble_devices": validate_list("ble_devices", include_name=True),
+        "ap_clients": validate_list("ap_clients", include_name=False),
+    }
+
+
+def validate_espnow_packets(payload, node_tokens):
+    if payload is None:
+        return []
+    if not isinstance(payload, list) or len(payload) > MAX_BATCH_ESPNOW_PACKETS:
+        raise ValueError("espnow_packets is invalid")
+
+    validated_packets = []
+    header_format = "<4sBB32sIB"
+    reading_format = "<BBi"
+    header_size = struct.calcsize(header_format)
+    reading_size = struct.calcsize(reading_format)
+    for envelope in payload:
+        if not isinstance(envelope, dict):
+            raise ValueError("ESP-NOW packet envelope is invalid")
+        source_mac = envelope.get("source_mac")
+        packet_hex = envelope.get("packet_hex")
+        if not isinstance(source_mac, str) or not MAC_PATTERN.fullmatch(source_mac):
+            raise ValueError("ESP-NOW source MAC is invalid")
+        if (
+            not isinstance(packet_hex, str)
+            or len(packet_hex) > MAX_ESPNOW_PACKET_BYTES * 2
+            or len(packet_hex) % 2
+        ):
+            raise ValueError("ESP-NOW packet data is invalid")
+        try:
+            packet = bytes.fromhex(packet_hex)
+        except ValueError as error:
+            raise ValueError("ESP-NOW packet data is not hexadecimal") from error
+        if (
+            len(packet) < header_size + 1 + 16
+            or len(packet) > MAX_ESPNOW_PACKET_BYTES
+        ):
+            raise ValueError("ESP-NOW packet length is invalid")
+
+        magic, version, node_id_length, node_id_bytes, sequence, reading_count = (
+            struct.unpack_from(header_format, packet)
+        )
+        if magic != b"WWH1" or version != 1:
+            raise ValueError("ESP-NOW packet version is unsupported")
+        if not 1 <= node_id_length <= 32 or not 1 <= reading_count <= MAX_SENSOR_READINGS:
+            raise ValueError("ESP-NOW packet header is invalid")
+        if any(node_id_bytes[node_id_length:]):
+            raise ValueError("ESP-NOW node ID padding must be zero")
+        try:
+            node_id = node_id_bytes[:node_id_length].decode("ascii")
+        except UnicodeDecodeError as error:
+            raise ValueError("ESP-NOW node ID is invalid") from error
+        if not NODE_ID_PATTERN.fullmatch(node_id) or sequence == 0:
+            raise ValueError("ESP-NOW node ID or sequence is invalid")
+
+        expected_length = header_size + reading_count * reading_size + 16
+        if len(packet) != expected_length:
+            raise ValueError("ESP-NOW packet length does not match reading count")
+
+        token = node_tokens.get(node_id)
+        if not token:
+            raise ValueError("ESP-NOW sender is not paired")
+        signed_message = bytes.fromhex(source_mac.replace(":", "")) + packet[:-16]
+        expected_signature = hmac.new(
+            token.encode("utf-8"), signed_message, "sha256"
+        ).digest()[:16]
+        if not hmac.compare_digest(packet[-16:], expected_signature):
+            raise ValueError("ESP-NOW packet authentication failed")
+
+        readings = []
+        offset = header_size
+        for _ in range(reading_count):
+            sensor_type, unit, value_milli = struct.unpack_from(
+                reading_format, packet, offset
+            )
+            if sensor_type not in SENSOR_TYPES or unit not in SENSOR_UNITS:
+                raise ValueError("ESP-NOW sensor type or unit is unsupported")
+            if unit not in (0, sensor_type):
+                raise ValueError("ESP-NOW sensor type and unit do not match")
+            readings.append(
+                {
+                    "sensor_type": SENSOR_TYPES[sensor_type],
+                    "unit": SENSOR_UNITS[unit],
+                    "value_milli": value_milli,
+                }
+            )
+            offset += reading_size
+
+        validated_packets.append(
+            {
+                "node_id": node_id,
+                "source_mac": source_mac.upper(),
+                "sequence": sequence,
+                "readings": readings,
+            }
+        )
+    return validated_packets
+
+
+def parse_node_tokens(raw_value):
+    if not raw_value:
+        raise ValueError("WAVEWATCHER_NODE_TOKENS must contain paired node credentials")
+    try:
+        tokens = json.loads(raw_value)
+    except json.JSONDecodeError as error:
+        raise ValueError("WAVEWATCHER_NODE_TOKENS must be a JSON object") from error
+    if not isinstance(tokens, dict) or not tokens:
+        raise ValueError("WAVEWATCHER_NODE_TOKENS must be a non-empty JSON object")
+    if len(set(tokens.values())) != len(tokens):
+        raise ValueError("Each node must have a unique token")
+    for node_id, token in tokens.items():
+        if not isinstance(node_id, str) or not NODE_ID_PATTERN.fullmatch(node_id):
+            raise ValueError("WAVEWATCHER_NODE_TOKENS contains an invalid node ID")
+        if not isinstance(token, str) or len(token) < 32:
+            raise ValueError("Each node token must contain at least 32 characters")
+    return tokens
+
+
+def _source_insight(history, latest):
+    baseline = history[-BASELINE_WINDOW_FRAMES - 1:-1]
+    confidence = min(1.0, len(baseline) / BASELINE_WINDOW_FRAMES)
+    if len(baseline) < BASELINE_MIN_FRAMES:
+        return {
+            "status": "learning",
+            "baseline_frames": len(baseline),
+            "confidence": round(confidence, 2),
+            "recommendation": (
+                f"Learning this source's signal baseline "
+                f"({len(baseline)}/{BASELINE_MIN_FRAMES} samples)."
+            ),
+        }
+
+    values = [frame["variance"] for frame in baseline]
+    center = statistics.median(values)
+    deviations = [abs(value - center) for value in values]
+    spread = statistics.median(deviations) * 1.4826
+    unusual = latest["variance"] > center + max(5.0, spread * 3.0)
+    if unusual:
+        return {
+            "status": "change",
+            "baseline_frames": len(baseline),
+            "confidence": round(confidence, 2),
+            "recommendation": (
+                "Signal variation is above this source's recent baseline. "
+                "Check for movement or changing radio conditions."
+            ),
+        }
+    return {
+        "status": "typical",
+        "baseline_frames": len(baseline),
+        "confidence": round(confidence, 2),
+        "recommendation": "No unusual signal variation versus the recent baseline.",
+    }
 
 
 class FrameStore:
-    def __init__(self):
+    def __init__(self, database_path=None, retention_days=30):
         self._frames = deque(maxlen=MAX_STORED_FRAMES)
         self._lock = threading.Lock()
         self._total_frames = 0
+        self._stored_count = 0
+        self._node_stats = {}
+        self._node_discovery = {}
+        self._sensor_sequences = {}
+        self._sensor_readings = deque(maxlen=MAX_STORED_SENSOR_READINGS)
+        self._database = None
+        self._retention_days = retention_days
+        self._last_retention_check = 0
+        if database_path:
+            database_path = Path(database_path)
+            database_path.parent.mkdir(parents=True, exist_ok=True)
+            self._database = sqlite3.connect(database_path, check_same_thread=False)
+            self._database.execute("PRAGMA journal_mode=WAL")
+            self._database.execute(
+                "CREATE TABLE IF NOT EXISTS telemetry_frames ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "received_at TEXT NOT NULL, payload TEXT NOT NULL)"
+            )
+            self._database.execute(
+                "CREATE TABLE IF NOT EXISTS node_capture_stats ("
+                "node_id TEXT PRIMARY KEY, boot_id TEXT NOT NULL, "
+                "callbacks INTEGER, "
+                "queue_drops INTEGER, rate_limited INTEGER, "
+                "http_attempts INTEGER, http_failures INTEGER, "
+                "http_accepted_frames INTEGER, "
+                "espnow_queue_drops INTEGER, "
+                "server_accepted INTEGER NOT NULL, updated_at TEXT NOT NULL)"
+            )
+            self._database.execute(
+                "CREATE TABLE IF NOT EXISTS node_discovery ("
+                "node_id TEXT PRIMARY KEY, ble_devices TEXT NOT NULL, "
+                "ap_clients TEXT NOT NULL, updated_at TEXT NOT NULL)"
+            )
+            self._database.execute(
+                "CREATE TABLE IF NOT EXISTS sensor_node_sequences ("
+                "node_id TEXT NOT NULL, source_mac TEXT NOT NULL, "
+                "sequence INTEGER NOT NULL, PRIMARY KEY(node_id, source_mac))"
+            )
+            self._database.execute(
+                "CREATE TABLE IF NOT EXISTS sensor_readings ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, node_id TEXT NOT NULL, "
+                "source_mac TEXT NOT NULL, sequence INTEGER NOT NULL, "
+                "sensor_type TEXT NOT NULL, unit TEXT NOT NULL, "
+                "value_milli INTEGER NOT NULL, received_at TEXT NOT NULL)"
+            )
+            self._database.execute(
+                "CREATE INDEX IF NOT EXISTS telemetry_frames_received_at "
+                "ON telemetry_frames(received_at)"
+            )
+            self._database.execute(
+                "CREATE INDEX IF NOT EXISTS sensor_readings_received_at "
+                "ON sensor_readings(received_at)"
+            )
+            capture_columns = {
+                row[1]
+                for row in self._database.execute(
+                    "PRAGMA table_info(node_capture_stats)"
+                ).fetchall()
+            }
+            if "espnow_queue_drops" not in capture_columns:
+                self._database.execute(
+                    "ALTER TABLE node_capture_stats "
+                    "ADD COLUMN espnow_queue_drops INTEGER"
+                )
+            self._database.commit()
+            self._prune_expired_frames()
+            self._restore_frames()
+            self._restore_node_stats()
+            self._restore_discovery()
+            self._restore_sensor_state()
+
+    def _prune_expired_frames(self):
+        if not self._database:
+            return
+        cutoff = datetime.now(timezone.utc).timestamp() - self._retention_days * 86400
+        cutoff_text = datetime.fromtimestamp(cutoff, timezone.utc).isoformat(
+            timespec="milliseconds"
+        )
+        cursor = self._database.execute(
+            "DELETE FROM telemetry_frames WHERE received_at < ?",
+            (cutoff_text,),
+        )
+        self._database.execute(
+            "DELETE FROM node_capture_stats WHERE updated_at < ?",
+            (cutoff_text,),
+        )
+        self._database.execute(
+            "DELETE FROM node_discovery WHERE updated_at < ?",
+            (cutoff_text,),
+        )
+        self._database.execute(
+            "DELETE FROM sensor_readings WHERE received_at < ?",
+            (cutoff_text,),
+        )
+        self._database.commit()
+        self._stored_count = max(0, self._stored_count - cursor.rowcount)
+        self._node_stats = {
+            node_id: stats
+            for node_id, stats in self._node_stats.items()
+            if stats.get("updated_at", "") >= cutoff_text
+        }
+        self._node_discovery = {
+            node_id: state
+            for node_id, state in self._node_discovery.items()
+            if state["updated_at"] >= cutoff_text
+        }
+        self._last_retention_check = time.monotonic()
+
+    def _restore_frames(self):
+        if not self._database:
+            return
+        row = self._database.execute(
+            "SELECT COALESCE(MAX(id), 0) FROM telemetry_frames"
+        ).fetchone()
+        self._total_frames = row[0]
+        self._stored_count = self._database.execute(
+            "SELECT COUNT(*) FROM telemetry_frames"
+        ).fetchone()[0]
+        rows = self._database.execute(
+            "SELECT id, received_at, payload FROM telemetry_frames "
+            "ORDER BY id DESC LIMIT ?",
+            (MAX_STORED_FRAMES,),
+        ).fetchall()
+        now = time.monotonic()
+        restored = []
+        for sequence, received_at, payload in reversed(rows):
+            frame = json.loads(payload)
+            parsed_at = datetime.fromisoformat(received_at)
+            age = max(0.0, (datetime.now(timezone.utc) - parsed_at).total_seconds())
+            age = max(age, ONLINE_TIMEOUT_SECONDS + 1)
+            restored.append(
+                {
+                    **frame,
+                    "sequence": sequence,
+                    "received_at": received_at,
+                    "_received_monotonic": now - age,
+                }
+            )
+        self._frames.extend(restored)
+
+    def _restore_node_stats(self):
+        if not self._database:
+            return
+        rows = self._database.execute(
+            "SELECT node_id, boot_id, callbacks, queue_drops, rate_limited, "
+            "http_attempts, http_failures, http_accepted_frames, "
+            "espnow_queue_drops, server_accepted, updated_at "
+            "FROM node_capture_stats"
+        ).fetchall()
+        for row in rows:
+            self._node_stats[row[0]] = {
+                "node_id": row[0],
+                "boot_id": row[1],
+                "callbacks": row[2],
+                "queue_drops": row[3],
+                "rate_limited": row[4],
+                "http_attempts": row[5],
+                "http_failures": row[6],
+                "http_accepted_frames": row[7],
+                "espnow_queue_drops": row[8],
+                "server_accepted": row[9],
+                "updated_at": row[10],
+            }
+
+    def _restore_discovery(self):
+        if not self._database:
+            return
+        rows = self._database.execute(
+            "SELECT node_id, ble_devices, ap_clients, updated_at FROM node_discovery"
+        ).fetchall()
+        for node_id, ble_devices, ap_clients, updated_at in rows:
+            self._node_discovery[node_id] = {
+                "updated_at": updated_at,
+                "ble_devices": json.loads(ble_devices),
+                "ap_clients": json.loads(ap_clients),
+            }
+
+    def _restore_sensor_state(self):
+        if not self._database:
+            return
+        rows = self._database.execute(
+            "SELECT node_id, source_mac, sequence FROM sensor_node_sequences"
+        ).fetchall()
+        for node_id, source_mac, sequence in rows:
+            self._sensor_sequences[(node_id, source_mac)] = sequence
+        rows = self._database.execute(
+            "SELECT node_id, source_mac, sequence, sensor_type, unit, "
+            "value_milli, received_at FROM sensor_readings "
+            "ORDER BY id DESC LIMIT ?",
+            (MAX_STORED_SENSOR_READINGS,),
+        ).fetchall()
+        for row in reversed(rows):
+            self._sensor_readings.append(
+                {
+                    "node_id": row[0],
+                    "source_mac": row[1],
+                    "sequence": row[2],
+                    "sensor_type": row[3],
+                    "unit": row[4],
+                    "value_milli": row[5],
+                    "received_at": row[6],
+                }
+            )
+
+    @staticmethod
+    def _sequence_is_newer(candidate, previous):
+        difference = (candidate - previous) & 0xFFFFFFFF
+        return 0 < difference < 0x80000000
 
     def add(self, frame):
+        sequences, _, _ = self.add_many([frame])
+        return sequences[0]
+
+    def add_many(
+        self,
+        frames,
+        capture_stats=None,
+        discovery=None,
+        sensor_packets=None,
+        gateway_node_id=None,
+    ):
+        sensor_packets = sensor_packets or []
+        node_id = gateway_node_id or (
+            frames[0]["rx_node_id"] if frames else None
+        )
         received_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
         with self._lock:
-            self._total_frames += 1
-            stored = {
-                **frame,
-                "sequence": self._total_frames,
-                "received_at": received_at,
-                "_received_monotonic": time.monotonic(),
+            sequences = []
+            for frame in frames:
+                payload = json.dumps(frame, separators=(",", ":"), allow_nan=False)
+                if self._database:
+                    cursor = self._database.execute(
+                        "INSERT INTO telemetry_frames(received_at, payload) VALUES (?, ?)",
+                        (received_at, payload),
+                    )
+                    sequence = cursor.lastrowid
+                else:
+                    sequence = self._total_frames + 1
+                self._total_frames = max(self._total_frames, sequence)
+                self._frames.append(
+                    {
+                        **frame,
+                        "sequence": sequence,
+                        "received_at": received_at,
+                        "_received_monotonic": time.monotonic(),
+                    }
+                )
+                self._stored_count += 1
+                sequences.append(sequence)
+
+            accepted_sensor_packets = 0
+            rejected_sensor_packets = 0
+            for packet in sensor_packets:
+                sequence_key = (packet["node_id"], packet["source_mac"])
+                previous = self._sensor_sequences.get(sequence_key)
+                if previous is not None and not self._sequence_is_newer(
+                    packet["sequence"], previous
+                ):
+                    rejected_sensor_packets += 1
+                    continue
+                self._sensor_sequences[sequence_key] = packet["sequence"]
+                if self._database:
+                    self._database.execute(
+                        "INSERT INTO sensor_node_sequences(node_id, source_mac, sequence) "
+                        "VALUES (?, ?, ?) ON CONFLICT(node_id, source_mac) "
+                        "DO UPDATE SET sequence=excluded.sequence",
+                        (packet["node_id"], packet["source_mac"], packet["sequence"]),
+                    )
+                for reading in packet["readings"]:
+                    stored_reading = {
+                        "node_id": packet["node_id"],
+                        "source_mac": packet["source_mac"],
+                        "sequence": packet["sequence"],
+                        **reading,
+                        "received_at": received_at,
+                    }
+                    self._sensor_readings.append(stored_reading)
+                    if self._database:
+                        self._database.execute(
+                            "INSERT INTO sensor_readings("
+                            "node_id, source_mac, sequence, sensor_type, unit, "
+                            "value_milli, received_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                            (
+                                packet["node_id"],
+                                packet["source_mac"],
+                                packet["sequence"],
+                                reading["sensor_type"],
+                                reading["unit"],
+                                reading["value_milli"],
+                                received_at,
+                            ),
+                        )
+                accepted_sensor_packets += 1
+
+            if node_id and (
+                frames or capture_stats is not None or discovery is not None
+                or sensor_packets
+            ):
+                stats = self._node_stats.setdefault(
+                    node_id,
+                    {
+                        "node_id": node_id,
+                        "boot_id": capture_stats["boot_id"] if capture_stats else "",
+                        **{key: None for key in CAPTURE_COUNTERS},
+                        "server_accepted": 0,
+                        "updated_at": received_at,
+                    },
+                )
+                stats["updated_at"] = received_at
+                if capture_stats:
+                    if stats["boot_id"] != capture_stats["boot_id"]:
+                        stats["boot_id"] = capture_stats["boot_id"]
+                        for key in CAPTURE_COUNTERS:
+                            stats[key] = capture_stats.get(key)
+                    for key in CAPTURE_COUNTERS:
+                        value = capture_stats.get(key)
+                        if value is not None:
+                            stats[key] = (
+                                value if stats[key] is None
+                                else max(stats[key], value)
+                            )
+                stats["server_accepted"] += len(frames)
+                if self._database:
+                    self._database.execute(
+                        "INSERT INTO node_capture_stats("
+                        "node_id, boot_id, callbacks, queue_drops, rate_limited, "
+                        "http_attempts, http_failures, http_accepted_frames, "
+                        "espnow_queue_drops, server_accepted, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                        "ON CONFLICT(node_id) DO UPDATE SET "
+                        "boot_id=excluded.boot_id, "
+                        "callbacks=excluded.callbacks, queue_drops=excluded.queue_drops, "
+                        "rate_limited=excluded.rate_limited, "
+                        "http_attempts=excluded.http_attempts, "
+                        "http_failures=excluded.http_failures, "
+                        "http_accepted_frames=excluded.http_accepted_frames, "
+                        "espnow_queue_drops=excluded.espnow_queue_drops, "
+                        "server_accepted=excluded.server_accepted, "
+                        "updated_at=excluded.updated_at",
+                        (
+                            node_id,
+                            stats["boot_id"],
+                            stats["callbacks"],
+                            stats["queue_drops"],
+                            stats["rate_limited"],
+                            stats["http_attempts"],
+                            stats["http_failures"],
+                            stats["http_accepted_frames"],
+                            stats["espnow_queue_drops"],
+                            stats["server_accepted"],
+                            received_at,
+                        ),
+                    )
+                if discovery is not None:
+                    stored_discovery = {
+                        "updated_at": received_at,
+                        **discovery,
+                    }
+                    self._node_discovery[node_id] = stored_discovery
+                    if self._database:
+                        self._database.execute(
+                            "INSERT INTO node_discovery("
+                            "node_id, ble_devices, ap_clients, updated_at) "
+                            "VALUES (?, ?, ?, ?) "
+                            "ON CONFLICT(node_id) DO UPDATE SET "
+                            "ble_devices=excluded.ble_devices, "
+                            "ap_clients=excluded.ap_clients, "
+                            "updated_at=excluded.updated_at",
+                            (
+                                node_id,
+                                json.dumps(discovery["ble_devices"], separators=(",", ":")),
+                                json.dumps(discovery["ap_clients"], separators=(",", ":")),
+                                received_at,
+                            ),
+                        )
+            if self._database:
+                self._database.commit()
+                if time.monotonic() - self._last_retention_check >= 3600:
+                    self._prune_expired_frames()
+        return sequences, accepted_sensor_packets, rejected_sensor_packets
+
+    def sensor_readings(self):
+        with self._lock:
+            cutoff = datetime.fromtimestamp(
+                datetime.now(timezone.utc).timestamp()
+                - self._retention_days * 86400,
+                timezone.utc,
+            ).isoformat(timespec="milliseconds")
+            return [
+                dict(reading)
+                for reading in self._sensor_readings
+                if reading["received_at"] >= cutoff
+            ]
+
+    def capture_stats(self):
+        with self._lock:
+            cutoff = datetime.fromtimestamp(
+                datetime.now(timezone.utc).timestamp()
+                - self._retention_days * 86400,
+                timezone.utc,
+            ).isoformat(timespec="milliseconds")
+            return [
+                dict(stats)
+                for stats in self._node_stats.values()
+                if stats.get("updated_at", "") >= cutoff
+            ]
+
+    def discovery_snapshot(self):
+        with self._lock:
+            by_node = {
+                node_id: {
+                    "updated_at": state["updated_at"],
+                    "ble_devices": list(state["ble_devices"]),
+                    "ap_clients": list(state["ap_clients"]),
+                }
+                for node_id, state in self._node_discovery.items()
             }
-            self._frames.append(stored)
-        return stored["sequence"]
+        cutoff = datetime.fromtimestamp(
+            datetime.now(timezone.utc).timestamp()
+            - self._retention_days * 86400,
+            timezone.utc,
+        ).isoformat(timespec="milliseconds")
+        ble_devices = []
+        ap_clients = []
+        for node_id, state in by_node.items():
+            if state["updated_at"] < cutoff:
+                continue
+            ble_devices.extend(
+                {
+                    **device,
+                    "node_id": node_id,
+                    "last_seen_at": state["updated_at"],
+                }
+                for device in state["ble_devices"]
+            )
+            ap_clients.extend(
+                {
+                    **device,
+                    "node_id": node_id,
+                    "last_seen_at": state["updated_at"],
+                }
+                for device in state["ap_clients"]
+            )
+        return {"ble_devices": ble_devices, "ap_clients": ap_clients}
+
+    def close(self):
+        with self._lock:
+            if self._database:
+                self._database.close()
+                self._database = None
 
     @staticmethod
     def _summary(frame):
@@ -140,17 +839,24 @@ class FrameStore:
     def snapshot(self):
         with self._lock:
             frames = list(self._frames)
-            total_frames = self._total_frames
 
         if not frames:
             return {
                 "status": "waiting",
-                "frames_total": 0,
+                "frames_total": self._stored_count,
                 "frames_per_second": 0,
                 "last_received_at": None,
                 "latest": None,
                 "trend": [],
                 "nodes": [],
+                "observed_sources": [],
+                "capture_stats": self.capture_stats(),
+                "insights": {
+                    "status": "waiting",
+                    "confidence": None,
+                    "recommendation": "Waiting for compatible CSI telemetry.",
+                },
+                "waterfall": [],
             }
 
         now = time.monotonic()
@@ -172,7 +878,16 @@ class FrameStore:
             trend_frames.append(latest)
 
         nodes = {}
+        sources = {}
         for frame in frames:
+            source = sources.setdefault(
+                frame["tx_mac"],
+                {"tx_mac": frame["tx_mac"], "frames_observed": 0, "history": []},
+            )
+            source["frames_observed"] += 1
+            source["latest"] = frame
+            source["history"].append(frame)
+
             node = nodes.setdefault(
                 frame["rx_node_id"],
                 {"rx_node_id": frame["rx_node_id"], "frames_buffered": 0},
@@ -194,19 +909,88 @@ class FrameStore:
                 }
             )
         node_summaries.sort(key=lambda item: item["rx_node_id"])
+        observed_sources = []
+        for source in sources.values():
+            source_latest = source.pop("latest")
+            source_history = source.pop("history")
+            insight = _source_insight(source_history, source_latest)
+            observed_sources.append(
+                {
+                    **source,
+                    "tx_name": source_latest.get("tx_name"),
+                    "rssi": source_latest["rssi"],
+                    "last_received_at": source_latest["received_at"],
+                    **insight,
+                }
+            )
+        observed_sources.sort(key=lambda item: item["tx_mac"])
+        change_count = sum(
+            source["status"] == "change" for source in observed_sources
+        )
+        learning_count = sum(
+            source["status"] == "learning" for source in observed_sources
+        )
+        if change_count:
+            insight_summary = {
+                "status": "change",
+                "confidence": round(
+                    min(source["confidence"] for source in observed_sources), 2
+                ),
+                "recommendation": (
+                    f"{change_count} source(s) show higher signal variation than "
+                    "their recent baseline. This is a local signal observation, "
+                    "not a diagnosis."
+                ),
+            }
+        elif learning_count:
+            insight_summary = {
+                "status": "learning",
+                "confidence": round(
+                    min(source["confidence"] for source in observed_sources), 2
+                ),
+                "recommendation": (
+                    "Learning per-source baselines. No cloud AI is used, and "
+                    "the hub does not change firmware or settings automatically."
+                ),
+            }
+        else:
+            insight_summary = {
+                "status": "typical",
+                "confidence": round(
+                    min(source["confidence"] for source in observed_sources), 2
+                ),
+                "recommendation": (
+                    "No unusual signal variation versus the recent local baselines."
+                ),
+            }
 
         latest_public = self._summary(latest)
         latest_public["timestamp_us"] = latest["timestamp_us"]
         latest_public["subcarriers"] = latest["subcarriers"]
+        waterfall_frames = [
+            frame for frame in frames if frame["rx_node_id"] == latest["rx_node_id"]
+        ][-MAX_WATERFALL_FRAMES:]
 
         return {
             "status": "live" if latest_age <= ONLINE_TIMEOUT_SECONDS else "waiting",
-            "frames_total": total_frames,
+            "frames_total": (
+                self._stored_count if self._database else len(frames)
+            ),
             "frames_per_second": round(len(recent) / active_window, 2),
             "last_received_at": latest["received_at"],
             "latest": latest_public,
             "trend": [self._summary(frame) for frame in trend_frames],
             "nodes": node_summaries,
+            "observed_sources": observed_sources,
+            "capture_stats": self.capture_stats(),
+            "insights": insight_summary,
+            "waterfall": [
+                {
+                    "received_at": frame["received_at"],
+                    "subcarriers": frame["subcarriers"],
+                }
+                for frame in waterfall_frames
+            ],
         }
 
 
@@ -214,13 +998,25 @@ class DashboardServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, address, frame_store=None):
+    def __init__(
+        self,
+        address,
+        frame_store=None,
+        node_tokens=None,
+        require_auth=False,
+        require_tls_for_ingest=False,
+        tls_enabled=False,
+    ):
         self.frame_store = frame_store or FrameStore()
+        self.node_tokens = node_tokens or {}
+        self.require_auth = require_auth
+        self.require_tls_for_ingest = require_tls_for_ingest
+        self.tls_enabled = tls_enabled
         super().__init__(address, DashboardHandler)
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
-    server_version = "WaveWatcherDashboard/1.0"
+    server_version = "WaveWatcherHubDashboard/1.0"
 
     def _send_json(self, status, payload):
         body = json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
@@ -268,7 +1064,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/state":
-            self._send_json(HTTPStatus.OK, self.server.frame_store.snapshot())
+            if self.server.require_tls_for_ingest and not self.server.tls_enabled:
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"error": "dashboard state requires HTTPS"},
+                )
+                return
+            state = self.server.frame_store.snapshot()
+            state.update(self.server.frame_store.discovery_snapshot())
+            state["sensor_readings"] = self.server.frame_store.sensor_readings()
+            self._send_json(HTTPStatus.OK, state)
             return
 
         if path == "/api/health":
@@ -286,7 +1091,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
     def do_POST(self):
-        if urlsplit(self.path).path != "/api/ingest/csi":
+        path = urlsplit(self.path).path
+        if path not in ("/api/ingest/csi", "/api/ingest/csi/batch"):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
             return
 
@@ -317,13 +1123,94 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
         try:
             payload = json.loads(body.decode("utf-8"))
-            frame = validate_frame(payload)
+            if path == "/api/ingest/csi/batch":
+                if not isinstance(payload, dict) or not isinstance(
+                    payload.get("frames"), list
+                ):
+                    raise ValueError("frames must be an array")
+                raw_frames = payload["frames"]
+                if len(raw_frames) > MAX_BATCH_FRAMES:
+                    raise ValueError(f"batch cannot exceed {MAX_BATCH_FRAMES} frames")
+                frames = [validate_frame(frame) for frame in raw_frames]
+                capture_stats = validate_capture_stats(
+                    payload.get("capture_stats")
+                )
+                discovery = validate_discovery_devices(payload.get("discovery"))
+                gateway_node_id = payload.get("gateway_node_id")
+                if gateway_node_id is not None and (
+                    not isinstance(gateway_node_id, str)
+                    or not NODE_ID_PATTERN.fullmatch(gateway_node_id)
+                ):
+                    raise ValueError("gateway_node_id is invalid")
+                sensor_packets = validate_espnow_packets(
+                    payload.get("espnow_packets"), self.server.node_tokens
+                )
+                if not frames and not sensor_packets:
+                    raise ValueError("batch must contain frames or ESP-NOW packets")
+            else:
+                frames = [validate_frame(payload)]
+                capture_stats = None
+                discovery = None
+                gateway_node_id = None
+                sensor_packets = []
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as error:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
             return
 
-        sequence = self.server.frame_store.add(frame)
-        self._send_json(HTTPStatus.ACCEPTED, {"accepted": True, "sequence": sequence})
+        node_ids = {frame["rx_node_id"] for frame in frames}
+        if len(node_ids) > 1:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": "all frames in a batch must come from the same node"},
+            )
+            return
+        frame_node_id = next(iter(node_ids), None)
+        node_id = gateway_node_id or frame_node_id
+        if not node_id or (frame_node_id and frame_node_id != node_id):
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": "gateway_node_id must match the CSI frame node"},
+            )
+            return
+        if self.server.require_tls_for_ingest and not self.server.tls_enabled:
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"error": "telemetry ingestion requires HTTPS"},
+            )
+            return
+        if self.server.require_auth:
+            supplied = self.headers.get("Authorization", "")
+            expected = self.server.node_tokens.get(node_id)
+            if (
+                not expected
+                or not supplied.startswith("Bearer ")
+                or not hmac.compare_digest(supplied[7:], expected)
+            ):
+                self._send_json(
+                    HTTPStatus.UNAUTHORIZED,
+                    {"error": "node is not paired or credentials are invalid"},
+                )
+                return
+
+        sequences, accepted_sensor_packets, rejected_sensor_packets = (
+            self.server.frame_store.add_many(
+                frames,
+                capture_stats,
+                discovery,
+                sensor_packets,
+                node_id,
+            )
+        )
+        self._send_json(
+            HTTPStatus.ACCEPTED,
+            {
+                "accepted": len(sequences),
+                "first_sequence": sequences[0] if sequences else None,
+                "last_sequence": sequences[-1] if sequences else None,
+                "sensor_accepted": accepted_sensor_packets,
+                "sensor_rejected": rejected_sensor_packets,
+            },
+        )
 
     def log_message(self, format_string, *args):
         print(
@@ -338,14 +1225,46 @@ def main():
     try:
         port = int(os.environ.get("WAVEWATCHER_PORT", "3000"))
         https_port = int(os.environ.get("WAVEWATCHER_HTTPS_PORT", "3443"))
+        retention_days = int(os.environ.get("WAVEWATCHER_RETENTION_DAYS", "30"))
     except ValueError as error:
-        raise SystemExit("Dashboard ports must be integers") from error
+        raise SystemExit("Dashboard ports and retention days must be integers") from error
     if not 1 <= port <= 65535:
         raise SystemExit("WAVEWATCHER_PORT must be between 1 and 65535")
+    if not 1 <= retention_days <= 3650:
+        raise SystemExit("WAVEWATCHER_RETENTION_DAYS must be between 1 and 3650")
+
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    default_token_file = (
+        Path(local_app_data) / "WaveWatcher" / "node_tokens.json"
+        if local_app_data
+        else Path.home() / ".config" / "WaveWatcher" / "node_tokens.json"
+    )
+    token_file = Path(
+        os.environ.get("WAVEWATCHER_NODE_TOKENS_FILE", str(default_token_file))
+    )
+    token_value = os.environ.get("WAVEWATCHER_NODE_TOKENS")
+    if token_value is None:
+        try:
+            token_value = token_file.read_text(encoding="utf-8")
+        except OSError as error:
+            if not isinstance(error, FileNotFoundError):
+                raise SystemExit(f"Could not read paired-node token file: {error}") from error
+            token_value = None
+    if token_value:
+        try:
+            node_tokens = parse_node_tokens(token_value)
+        except ValueError as error:
+            raise SystemExit(str(error)) from error
+    else:
+        node_tokens = {}
+        print(
+            "No paired node credentials found. Dashboard starts read-only; "
+            f"create {token_file} to enable authenticated telemetry.",
+            flush=True,
+        )
 
     certificate = os.environ.get("WAVEWATCHER_TLS_CERT")
     private_key = os.environ.get("WAVEWATCHER_TLS_KEY")
-    local_app_data = os.environ.get("LOCALAPPDATA")
     if not certificate and not private_key and local_app_data:
         certificate_dir = Path(local_app_data) / "WaveWatcher" / "certs"
         default_certificate = certificate_dir / "dashboard-chain.pem"
@@ -356,50 +1275,82 @@ def main():
 
     if bool(certificate) != bool(private_key):
         raise SystemExit("Set both WAVEWATCHER_TLS_CERT and WAVEWATCHER_TLS_KEY")
+    if not certificate:
+        raise SystemExit("Authenticated telemetry requires the HTTPS certificate and key")
+    if not 1 <= https_port <= 65535 or https_port == port:
+        raise SystemExit("WAVEWATCHER_HTTPS_PORT must be a different valid port")
 
-    store = FrameStore()
-    http_server = DashboardServer((host, port), store)
-    https_server = None
-    if certificate and private_key:
-        if not 1 <= https_port <= 65535 or https_port == port:
-            raise SystemExit("WAVEWATCHER_HTTPS_PORT must be a different valid port")
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.minimum_version = ssl.TLSVersion.TLSv1_2
-        try:
-            context.load_cert_chain(certificate, private_key)
-            https_server = DashboardServer((host, https_port), store)
-            https_server.socket = context.wrap_socket(
-                https_server.socket,
-                server_side=True,
+    database_path = os.environ.get("WAVEWATCHER_DB_PATH")
+    if database_path is None:
+        if local_app_data:
+            database_path = str(
+                Path(local_app_data) / "WaveWatcher" / "telemetry.sqlite3"
             )
-        except (OSError, ssl.SSLError):
-            http_server.server_close()
-            if https_server:
-                https_server.server_close()
-            raise
+        else:
+            state_home = os.environ.get(
+                "XDG_STATE_HOME",
+                str(Path.home() / ".local" / "state"),
+            )
+            database_path = str(Path(state_home) / "WaveWatcher" / "telemetry.sqlite3")
 
-    if https_server:
-        https_thread = threading.Thread(
-            target=https_server.serve_forever,
-            name="wavewatcher-https",
-            daemon=True,
+    store = FrameStore(database_path, retention_days)
+    http_server = DashboardServer(
+        (host, port),
+        store,
+        node_tokens=node_tokens,
+        require_auth=True,
+        require_tls_for_ingest=True,
+    )
+    https_server = None
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    try:
+        context.load_cert_chain(certificate, private_key)
+        https_server = DashboardServer(
+            (host, https_port),
+            store,
+            node_tokens=node_tokens,
+            require_auth=True,
+            require_tls_for_ingest=True,
+            tls_enabled=True,
         )
-        https_thread.start()
-        print(
-            f"Secure tablet dashboard listening on https://{host}:{https_port}",
-            flush=True,
+        https_server.socket = context.wrap_socket(
+            https_server.socket,
+            server_side=True,
         )
+    except (OSError, ssl.SSLError):
+        http_server.server_close()
+        if https_server:
+            https_server.server_close()
+        store.close()
+        raise
 
-    print(f"Device telemetry endpoint listening on http://{host}:{port}", flush=True)
+    https_thread = threading.Thread(
+        target=https_server.serve_forever,
+        name="wavewatcher-https",
+        daemon=True,
+    )
+    https_thread.start()
+    print(
+        f"Secure tablet dashboard and telemetry endpoint listening on "
+        f"https://{host}:{https_port}",
+        flush=True,
+    )
+
+    print(
+        f"HTTP dashboard state and ingestion are disabled; use HTTPS. "
+        f"HTTP listener remains on {host}:{port}.",
+        flush=True,
+    )
     try:
         http_server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         http_server.server_close()
-        if https_server:
-            https_server.shutdown()
-            https_server.server_close()
+        https_server.shutdown()
+        https_server.server_close()
+        store.close()
 
 
 if __name__ == "__main__":

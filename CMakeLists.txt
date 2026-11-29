@@ -5,4 +5,4 @@ set(SDKCONFIG_DEFAULTS "${CMAKE_CURRENT_LIST_DIR}/firmware/esp32_s3_n16r8/sdkcon
 set(EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/firmware/esp32_s3_n16r8/main")
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
-project(esp32_s3_edge_hub)
+project(WaveWatcherHub)

@@ -1,7 +1,7 @@
 {
   "id": "/",
-  "name": "WaveWatcher",
-  "short_name": "WaveWatcher",
+  "name": "WaveWatcherHub",
+  "short_name": "WaveWatcherHub",
   "description": "Live Wi-Fi CSI telemetry and receiver status",
   "start_url": "/",
   "scope": "/",

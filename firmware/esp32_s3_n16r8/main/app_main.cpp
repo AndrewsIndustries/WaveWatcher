@@ -10,10 +10,10 @@ extern "C" {
     void wifi_bridge_init(void);
     void csi_radar_init(void);
     void node_coordinator_init(void);
-    void node_coordinator_scan_all(void);
+    void hub_bluetooth_init(void);
 }
 
-static const char *TAG = "ESP32_S3_HUB";
+static const char *TAG = "WAVEWATCHER_HUB";
 
 extern "C" void app_main(void)
 {
@@ -25,21 +25,20 @@ extern "C" void app_main(void)
     ESP_ERROR_CHECK(ret);
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
-    ESP_LOGI(TAG, "Booting %s (%s) on ESP32-S3-N16R8", HUB_NODE_NAME, HUB_NODE_ID);
+    ESP_LOGI(TAG, "Booting WaveWatcherHub %s (%s) on ESP32-S3-N16R8",
+             HUB_NODE_NAME, HUB_NODE_ID);
 
     // 1. Bring up Wi-Fi STA uplink + SoftAP NAPT bridge
     wifi_bridge_init();
 
-    // 2. Register Wi-Fi CSI callback & start host 3D telemetry streamer
+    // 2. Capture ambient Wi-Fi CSI and stream telemetry to the host dashboard
     csi_radar_init();
 
-    // 3. Start Wi-Fi and ESP-NOW discovery
+    // 3. Start ESP-NOW discovery and Bluetooth control
     node_coordinator_init();
+    hub_bluetooth_init();
 
     while (true) {
-        if (AUTO_SCAN_SOURCES) {
-            node_coordinator_scan_all();
-        }
         vTaskDelay(pdMS_TO_TICKS(15000));
     }
 }

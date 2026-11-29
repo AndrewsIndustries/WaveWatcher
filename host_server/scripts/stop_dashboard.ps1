@@ -17,9 +17,9 @@ foreach ($process in $matchingProcesses) {
     }
 
     Stop-Process -Id $process.ProcessId -ErrorAction Stop
-    Write-Host "Stopped WaveWatcher dashboard (PID $($process.ProcessId))."
+    Write-Host "Stopped WaveWatcherHub dashboard (PID $($process.ProcessId))."
 }
 
 if ($matchingProcesses.Count -eq 0) {
-    Write-Host 'WaveWatcher dashboard is not running.'
+    Write-Host 'WaveWatcherHub dashboard is not running.'
 }

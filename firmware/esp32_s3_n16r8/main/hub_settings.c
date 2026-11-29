@@ -21,7 +21,7 @@
 #endif
 
 #ifndef BRIDGE_AP_SSID
-#define BRIDGE_AP_SSID "WaveWatcher-Setup"
+#define BRIDGE_AP_SSID "WaveWatcherHub-Setup"
 #endif
 
 #ifndef BRIDGE_AP_PASS
@@ -166,7 +166,7 @@ esp_err_t hub_settings_load(void)
         ESP_LOGW(TAG, "No valid setup AP password found; generating one");
         if (loaded.ap_ssid[0] == '\0') {
             if (!copy_default(loaded.ap_ssid, sizeof(loaded.ap_ssid),
-                              "WaveWatcher-Setup")) {
+                              "WaveWatcherHub-Setup")) {
                 err = ESP_ERR_INVALID_SIZE;
             } else {
                 missing_value = true;

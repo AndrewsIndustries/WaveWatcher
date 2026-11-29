@@ -23,7 +23,7 @@ if (!(Test-Path -LiteralPath $certificatePath) -or
     !(Test-Path -LiteralPath $privateKeyPath)) {
     & $certificateScript
     if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
-        throw 'Could not create the WaveWatcher HTTPS certificate.'
+        throw 'Could not create the WaveWatcherHub HTTPS certificate.'
     }
 }
 
@@ -83,19 +83,19 @@ if (!(Test-WaveWatcherDashboard)) {
             } else {
                 'No server error log was created.'
             }
-            throw "WaveWatcher server exited with code $($serverProcess.ExitCode). $errors"
+            throw "WaveWatcherHub server exited with code $($serverProcess.ExitCode). $errors"
         }
     }
 
     if (!$ready) {
-        throw "WaveWatcher did not start in time. Check $stderrPath"
+        throw "WaveWatcherHub did not start in time. Check $stderrPath"
     }
 }
 
 Start-Process $dashboardUrl
 Write-Host "Dashboard opened at $dashboardUrl"
 Write-Host 'Tablet link: https://<this-computer-LAN-IP>:3443/'
-Write-Host 'Telemetry endpoint: http://<this-computer-LAN-IP>:3000/api/ingest/csi'
+Write-Host 'Authenticated telemetry endpoint: https://<this-computer-LAN-IP>:3443/api/ingest/csi/batch'
 Get-NetIPAddress -AddressFamily IPv4 -AddressState Preferred `
     -ErrorAction SilentlyContinue |
     Where-Object {

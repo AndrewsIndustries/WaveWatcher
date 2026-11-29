@@ -9,14 +9,14 @@ $shell = New-Object -ComObject WScript.Shell
 
 foreach ($shortcut in @(
     @{
-        Name = 'WaveWatcher.lnk'
+        Name = 'WaveWatcherHub.lnk'
         Script = $startScript
-        Description = 'Start and open the WaveWatcher dashboard'
+        Description = 'Start and open the WaveWatcherHub dashboard'
     },
     @{
-        Name = 'WaveWatcher Stop.lnk'
+        Name = 'WaveWatcherHub Stop.lnk'
         Script = $stopScript
-        Description = 'Stop the WaveWatcher dashboard server'
+        Description = 'Stop the WaveWatcherHub dashboard server'
     }
 )) {
     $shortcutPath = Join-Path $desktop $shortcut.Name

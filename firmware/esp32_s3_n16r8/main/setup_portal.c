@@ -224,14 +224,14 @@ static esp_err_t index_handler(httpd_req_t *request)
         page, sizeof(page),
         "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-        "<title>WaveWatcher setup</title><style>"
+        "<title>WaveWatcherHub setup</title><style>"
         "body{font:16px system-ui;max-width:38rem;margin:2rem auto;padding:0 1rem;"
-        "background:#101820;color:#eef4f7}h1{color:#7ee0c3}label{display:block;"
+        "background:#101820;color:#eef4f7}h1{color:#62b6ff}label{display:block;"
         "margin:1rem 0 .3rem}input{box-sizing:border-box;width:100%%;padding:.7rem;"
         "border-radius:.4rem;border:1px solid #72818b}button{margin-top:1.2rem;"
-        "padding:.8rem 1rem;background:#7ee0c3;border:0;border-radius:.4rem;"
+        "padding:.8rem 1rem;background:#62b6ff;border:0;border-radius:.4rem;"
         "font-weight:bold}small{color:#c6d0d5}</style><body>"
-        "<h1>WaveWatcher setup</h1><p>Uplink status: %s</p>"
+        "<h1>WaveWatcherHub setup</h1><p>Uplink status: %s</p>"
         "<form method=\"post\" action=\"/save\">"
         "<input type=\"hidden\" name=\"token\" value=\"%016llx\">"
         "<label for=\"uplink_ssid\">Home Wi-Fi name (SSID)</label>"
@@ -247,7 +247,7 @@ static esp_err_t index_handler(httpd_req_t *request)
         "<option value=\"open\">Use no password</option></select>"
         "<small>Leave the SSID and password unchanged to keep the current "
         "connection. Clear the SSID to disable the uplink.</small>"
-        "<label for=\"ap_ssid\">WaveWatcher setup network name</label>"
+        "<label for=\"ap_ssid\">WaveWatcherHub setup network name</label>"
         "<input id=\"ap_ssid\" name=\"ap_ssid\" maxlength=\"32\" required value=\"%s\">"
         "<label for=\"ap_password\">New setup network password "
         "(leave blank to keep saved password)</label>"
@@ -352,7 +352,7 @@ static esp_err_t save_handler(httpd_req_t *request)
     err = httpd_resp_sendstr(
         request,
         "<!doctype html><html><meta charset=\"utf-8\"><title>Saved</title>"
-        "<p>Settings saved. WaveWatcher is restarting; reconnect to its setup "
+        "<p>Settings saved. WaveWatcherHub is restarting; reconnect to its setup "
         "network in a few seconds.</p></html>");
     if (err == ESP_OK) {
         vTaskDelay(pdMS_TO_TICKS(400));

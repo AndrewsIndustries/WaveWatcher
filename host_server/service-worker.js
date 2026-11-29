@@ -1,4 +1,4 @@
-const CACHE_NAME = "wavewatcher-shell-v1";
+const CACHE_NAME = "wavewatcherhub-shell-v10";
 const APP_SHELL = [
   "/",
   "/dashboard.css",
@@ -35,7 +35,7 @@ self.addEventListener("fetch", (event) => {
       fetch(request).catch(async () => {
         const cached = await caches.match("/");
         if (cached) return cached;
-        return new Response("WaveWatcher is offline.", {
+        return new Response("WaveWatcherHub is offline.", {
           status: 503,
           headers: { "Content-Type": "text/plain; charset=utf-8" },
         });

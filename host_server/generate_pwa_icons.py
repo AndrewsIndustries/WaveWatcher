@@ -6,7 +6,7 @@ from pathlib import Path
 
 OUTPUT_DIR = Path(__file__).with_name("icons")
 BACKGROUND = (16, 24, 32, 255)
-ACCENT = (126, 224, 195, 255)
+ACCENT = (98, 182, 255, 255)
 
 
 def _chunk(kind, data):

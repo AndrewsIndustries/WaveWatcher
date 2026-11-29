@@ -282,7 +282,7 @@ try {
 Copy-Item -LiteralPath $rootCertificatePath `
     -Destination $desktopRootCertificatePath -Force
 
-Write-Host 'WaveWatcher HTTPS certificate created.'
+Write-Host 'WaveWatcherHub HTTPS certificate created.'
 Write-Host 'The local CA is trusted for this Windows user.'
 Write-Host "For a tablet, transfer and install this public CA certificate: $desktopRootCertificatePath"
 Write-Host 'Keep dashboard-key.pem private; do not copy it to another device.'

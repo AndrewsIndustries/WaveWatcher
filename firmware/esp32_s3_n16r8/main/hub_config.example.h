@@ -1,14 +1,14 @@
 #pragma once
 
-#define HUB_NODE_ID             "wavewatcher-esp32-s3"
-#define HUB_NODE_NAME           "WaveWatcher Edge Hub"
-#define HUB_MDNS_HOSTNAME       "wavewatcher.local"
+#define HUB_NODE_ID             "wavewatcherhub-node-1"
+#define HUB_NODE_NAME           "WaveWatcherHub Node 1"
+#define HUB_MDNS_HOSTNAME       "wavewatcherhub.local"
 
 // Configure Wi-Fi credentials in the setup portal after first boot.
 #define WIFI_UPLINK_SSID        ""
 #define WIFI_UPLINK_PASS        ""
 #define BRIDGE_AP_ENABLED       1
-#define BRIDGE_AP_SSID          "WaveWatcher-Setup"
+#define BRIDGE_AP_SSID          "WaveWatcherHub-Setup"
 #define BRIDGE_AP_PASS          ""
 #define BRIDGE_AP_CHANNEL       6
 #define BRIDGE_AP_MAX_CLIENTS   10
@@ -21,4 +21,4 @@
 #define HOST_CSI_INGEST_URL     "http://192.168.4.100:3000/api/ingest/csi"
 #define GOOGLE_DRIVE_FOLDER_ID  ""
 #define GOOGLE_DRIVE_SYNC       0
-#define AUTO_SCAN_SOURCES       1
+#define AUTO_SCAN_SOURCES       0
