@@ -31,6 +31,7 @@ MAX_WATERFALL_FRAMES = 120
 MAX_TREND_POINTS = 180
 MAX_PENDING_NODE_REQUESTS = 64
 MAX_NODE_REQUESTS_PER_MINUTE = 5
+MAX_MAC_ALIASES = 512
 BASELINE_MIN_FRAMES = 8
 BASELINE_WINDOW_FRAMES = 30
 LIVE_WINDOW_SECONDS = 5.0
@@ -372,6 +373,128 @@ def _source_insight(history, latest):
     }
 
 
+def _cross_node_signal_summary(frames, now=None):
+    now = time.time() if now is None else now
+    bucket_seconds = 0.5
+    samples_by_node = {}
+    for frame in frames:
+        try:
+            received_at_text = frame["received_at"]
+            if received_at_text.endswith("Z"):
+                received_at_text = received_at_text[:-1] + "+00:00"
+            received_at = datetime.fromisoformat(received_at_text).timestamp()
+            variance = float(frame["variance"])
+            node_id = frame["rx_node_id"]
+        except (AttributeError, KeyError, TypeError, ValueError):
+            continue
+        age = now - received_at
+        if (
+            age < 0
+            or age > 30
+            or not math.isfinite(variance)
+            or not isinstance(node_id, str)
+        ):
+            continue
+        bucket = int(received_at / bucket_seconds)
+        node_samples = samples_by_node.setdefault(node_id, {})
+        node_samples.setdefault(bucket, []).append(variance)
+
+    streams = {
+        node_id: {
+            bucket: sum(values) / len(values)
+            for bucket, values in buckets.items()
+        }
+        for node_id, buckets in samples_by_node.items()
+        if buckets and now - max(
+            bucket * bucket_seconds + bucket_seconds / 2
+            for bucket in buckets
+        ) <= ONLINE_TIMEOUT_SECONDS
+    }
+    active_nodes = sorted(streams)
+    if len(active_nodes) < 2:
+        return {
+            "status": "insufficient_nodes",
+            "active_nodes": active_nodes,
+            "spike_nodes": [],
+            "correlation_matrix": {},
+        }
+
+    bucket_nodes = {}
+    for node_id, buckets in streams.items():
+        for bucket, value in buckets.items():
+            bucket_nodes.setdefault(bucket, {})[node_id] = value
+    shared_buckets = [
+        bucket for bucket, values in bucket_nodes.items() if len(values) >= 2
+    ]
+    if not shared_buckets:
+        return {
+            "status": "warming_up",
+            "active_nodes": active_nodes,
+            "spike_nodes": [],
+            "correlation_matrix": {
+                node_id: {other_id: None for other_id in active_nodes}
+                for node_id in active_nodes
+            },
+        }
+    latest_bucket = max(shared_buckets)
+    spike_nodes = []
+    for node_id, buckets in streams.items():
+        if latest_bucket not in buckets:
+            continue
+        ordered_values = [
+            value for bucket, value in sorted(buckets.items())
+            if bucket < latest_bucket
+        ][-30:]
+        if len(ordered_values) < 8:
+            continue
+        center = sum(ordered_values) / len(ordered_values)
+        spread = statistics.pstdev(ordered_values)
+        current = buckets[latest_bucket]
+        if current > center + 3 * spread:
+            spike_nodes.append(node_id)
+
+    correlation_matrix = {node_id: {} for node_id in active_nodes}
+    for left_index, left_id in enumerate(active_nodes):
+        for right_id in active_nodes[left_index:]:
+            common_buckets = sorted(
+                set(streams[left_id]).intersection(streams[right_id])
+            )[-60:]
+            correlation = None
+            if len(common_buckets) >= 8:
+                left_values = [streams[left_id][bucket] for bucket in common_buckets]
+                right_values = [streams[right_id][bucket] for bucket in common_buckets]
+                left_center = sum(left_values) / len(left_values)
+                right_center = sum(right_values) / len(right_values)
+                left_offsets = [value - left_center for value in left_values]
+                right_offsets = [value - right_center for value in right_values]
+                denominator = math.sqrt(
+                    sum(value * value for value in left_offsets)
+                    * sum(value * value for value in right_offsets)
+                )
+                if denominator:
+                    correlation = round(
+                        sum(
+                            left * right
+                            for left, right in zip(left_offsets, right_offsets)
+                        ) / denominator,
+                        4,
+                    )
+            correlation_matrix[left_id][right_id] = correlation
+            correlation_matrix[right_id][left_id] = correlation
+
+    status = (
+        "global_rf_interference" if len(spike_nodes) >= 2 else
+        "localized_motion" if spike_nodes else
+        "no_anomaly"
+    )
+    return {
+        "status": status,
+        "active_nodes": active_nodes,
+        "spike_nodes": sorted(spike_nodes),
+        "correlation_matrix": correlation_matrix,
+    }
+
+
 class FrameStore:
     def __init__(self, database_path=None, retention_days=30):
         self._frames = deque(maxlen=MAX_STORED_FRAMES)
@@ -381,6 +504,7 @@ class FrameStore:
         self._node_stats = {}
         self._node_discovery = {}
         self._node_requests = []
+        self._mac_aliases = {}
         self._sensor_sequences = {}
         self._sensor_readings = deque(maxlen=MAX_STORED_SENSOR_READINGS)
         self._database = None
@@ -420,6 +544,10 @@ class FrameStore:
             self._database.execute(
                 "CREATE INDEX IF NOT EXISTS node_access_requests_created_at "
                 "ON node_access_requests(created_at)"
+            )
+            self._database.execute(
+                "CREATE TABLE IF NOT EXISTS mac_aliases ("
+                "mac TEXT PRIMARY KEY, alias TEXT NOT NULL, updated_at TEXT NOT NULL)"
             )
             self._database.execute(
                 "CREATE TABLE IF NOT EXISTS sensor_node_sequences ("
@@ -837,6 +965,74 @@ class FrameStore:
             )
         return {"ble_devices": ble_devices, "ap_clients": ap_clients}
 
+    def mac_aliases(self):
+        with self._lock:
+            if self._database:
+                rows = self._database.execute(
+                    "SELECT mac, alias FROM mac_aliases ORDER BY mac"
+                ).fetchall()
+                return dict(rows)
+            return dict(self._mac_aliases)
+
+    def set_mac_alias(self, mac, alias):
+        with self._lock:
+            if self._database:
+                if alias:
+                    exists = self._database.execute(
+                        "SELECT 1 FROM mac_aliases WHERE mac = ?",
+                        (mac,),
+                    ).fetchone()
+                    count = self._database.execute(
+                        "SELECT COUNT(*) FROM mac_aliases"
+                    ).fetchone()[0]
+                    if not exists and count >= MAX_MAC_ALIASES:
+                        raise OverflowError("Too many saved MAC aliases")
+                    self._database.execute(
+                        "INSERT INTO mac_aliases(mac, alias, updated_at) "
+                        "VALUES (?, ?, ?) ON CONFLICT(mac) DO UPDATE SET "
+                        "alias=excluded.alias, updated_at=excluded.updated_at",
+                        (
+                            mac,
+                            alias,
+                            datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                        ),
+                    )
+                else:
+                    self._database.execute(
+                        "DELETE FROM mac_aliases WHERE mac = ?",
+                        (mac,),
+                    )
+                self._database.commit()
+                return
+
+            if alias and mac not in self._mac_aliases:
+                if len(self._mac_aliases) >= MAX_MAC_ALIASES:
+                    raise OverflowError("Too many saved MAC aliases")
+            if alias:
+                self._mac_aliases[mac] = alias
+            else:
+                self._mac_aliases.pop(mac, None)
+
+    def export_snapshot(self):
+        with self._lock:
+            frames = [
+                {key: value for key, value in frame.items() if not key.startswith("_")}
+                for frame in self._frames
+            ]
+        return {
+            "frames": frames,
+            "capture_stats": self.capture_stats(),
+            "sensor_readings": self.sensor_readings(),
+        }
+
+    def health_details(self):
+        with self._lock:
+            return {
+                "storage": "sqlite" if self._database else "memory",
+                "frames_retained": self._stored_count,
+                "retention_days": self._retention_days,
+            }
+
     def close(self):
         with self._lock:
             if self._database:
@@ -1015,6 +1211,7 @@ class FrameStore:
                     "confidence": None,
                     "recommendation": "Waiting for compatible CSI telemetry.",
                 },
+                "cross_node": _cross_node_signal_summary(frames),
                 "waterfall": [],
             }
 
@@ -1143,6 +1340,7 @@ class FrameStore:
             "observed_sources": observed_sources,
             "capture_stats": self.capture_stats(),
             "insights": insight_summary,
+            "cross_node": _cross_node_signal_summary(frames),
             "waterfall": [
                 {
                     "received_at": frame["received_at"],
@@ -1418,6 +1616,32 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, state)
             return
 
+        if path == "/api/export":
+            if self.server.require_tls_for_ingest and not self.server.tls_enabled:
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"error": "session export requires HTTPS"},
+                )
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                self.server.frame_store.export_snapshot(),
+            )
+            return
+
+        if path == "/api/mac-aliases":
+            if self.server.require_tls_for_ingest and not self.server.tls_enabled:
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"error": "MAC aliases require HTTPS"},
+                )
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                {"aliases": self.server.frame_store.mac_aliases()},
+            )
+            return
+
         if path == "/api/health":
             snapshot = self.server.frame_store.snapshot()
             self._send_json(
@@ -1426,6 +1650,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     "status": "ok",
                     "telemetry": snapshot["status"],
                     "frames_total": snapshot["frames_total"],
+                    "tls_enabled": self.server.tls_enabled,
+                    "retention_store": self.server.frame_store.health_details(),
                 },
             )
             return
@@ -1434,6 +1660,45 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlsplit(self.path).path
+        if path == "/api/mac-aliases":
+            if not self.server.tls_enabled or not self._is_same_origin_request():
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"error": "MAC alias updates require same-origin HTTPS"},
+                )
+                return
+            payload = self._read_json_body(4096)
+            if payload is None:
+                return
+            mac = payload.get("mac")
+            alias = payload.get("alias")
+            if not isinstance(mac, str) or not MAC_PATTERN.fullmatch(mac):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "mac must be a valid hardware address"},
+                )
+                return
+            if (
+                not isinstance(alias, str)
+                or len(alias) > 64
+                or any(ord(character) < 32 or ord(character) == 127 for character in alias)
+            ):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "alias must be at most 64 printable characters"},
+                )
+                return
+            try:
+                self.server.frame_store.set_mac_alias(mac.upper(), alias.strip())
+            except OverflowError as error:
+                self._send_json(
+                    HTTPStatus.TOO_MANY_REQUESTS,
+                    {"error": str(error)},
+                )
+                return
+            self._send_json(HTTPStatus.OK, {"saved": bool(alias.strip())})
+            return
+
         if path == "/api/node-requests":
             if not self.server.tls_enabled or not self._is_same_origin_request():
                 self._send_json(

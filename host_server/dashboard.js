@@ -18,10 +18,45 @@ const issuedNodeToken = document.querySelector("#issued-node-token");
 const issuedNodeTokenNote = document.querySelector("#issued-node-token-note");
 const issuedNodeTokenStatus = document.querySelector("#issued-node-token-status");
 const copyNodeTokenButton = document.querySelector("#copy-node-token");
+const diagnosticsApi = document.querySelector("#diag-api");
+const diagnosticsTls = document.querySelector("#diag-tls");
+const diagnosticsStream = document.querySelector("#diag-stream");
+const diagnosticsStore = document.querySelector("#diag-store");
+const diagnosticsMessage = document.querySelector("#diagnostic-message");
+const diagnosticCurl = document.querySelector("#diagnostic-curl");
+const testApiButton = document.querySelector("#test-api-endpoint");
+const copyDiagnosticCurlButton = document.querySelector("#copy-diagnostic-curl");
+const replayModeToggle = document.querySelector("#replay-mode");
+const replayFileInput = document.querySelector("#replay-file");
+const replayStatus = document.querySelector("#replay-status");
+const eventLog = document.querySelector("#event-log");
+const eventCount = document.querySelector("#event-count");
+const calibrateButton = document.querySelector("#calibrate-baseline");
+const calibrationProgress = document.querySelector("#calibration-progress");
+const calibrationCountdown = document.querySelector("#calibration-countdown");
+const clearBaselineButton = document.querySelector("#clear-baseline");
+const hideRandomizedMacs = document.querySelector("#hide-randomized-macs");
+const BASELINE_STORAGE_KEY = "wavewatcherhub-empty-room-baseline-v1";
+const MAC_ALIASES_STORAGE_KEY = "wavewatcherhub-mac-aliases-v1";
+const HIDE_RANDOMIZED_MACS_KEY = "wavewatcherhub-hide-randomized-macs-v1";
+const MAX_LOCAL_EVENTS = 200;
 let lastState = null;
 let pendingInstallPrompt = null;
 let bluetoothModeCharacteristic = null;
 let bluetoothServer = null;
+let refreshTimer = null;
+let refreshInFlight = false;
+let refreshFailures = 0;
+let replayMode = false;
+let replayState = null;
+let calibrationSession = null;
+let calibrationTimer = null;
+let baselineProfile = loadBaselineProfile();
+let macAliases = loadMacAliases();
+let previousSourceMacs = null;
+let previousNodeOnline = new Map();
+let signalEvents = [];
+let selectedEventTime = null;
 
 const bluetoothServiceUuid = "0000ffa0-0000-1000-8000-00805f9b34fb";
 const bluetoothStatusUuid = "0000ffa1-0000-1000-8000-00805f9b34fb";
@@ -37,13 +72,166 @@ function formatTime(value) {
   return Number.isNaN(date.getTime()) ? "--" : date.toLocaleTimeString();
 }
 
+function loadStoredJson(key, fallback) {
+  try {
+    const stored = localStorage.getItem(key);
+    return stored ? JSON.parse(stored) : fallback;
+  } catch (error) {
+    errorLabel.textContent = `Could not read saved dashboard settings: ${error.message}`;
+    return fallback;
+  }
+}
+
+function loadBaselineProfile() {
+  const profile = loadStoredJson(BASELINE_STORAGE_KEY, null);
+  return profile && Array.isArray(profile.mean) && Array.isArray(profile.standard_deviation)
+    ? profile
+    : null;
+}
+
+function loadMacAliases() {
+  const aliases = loadStoredJson(MAC_ALIASES_STORAGE_KEY, {});
+  return aliases && typeof aliases === "object" && !Array.isArray(aliases)
+    ? aliases
+    : {};
+}
+
+function saveStoredJson(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch (error) {
+    errorLabel.textContent = `Could not save dashboard settings: ${error.message}`;
+    throw error;
+  }
+}
+
+function delay(milliseconds) {
+  return new Promise((resolve) => window.setTimeout(resolve, milliseconds));
+}
+
+async function requestJson(url, options = {}, retries = 0) {
+  let lastError;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 3000);
+    try {
+      const response = await fetch(url, {
+        cache: "no-store",
+        ...options,
+        signal: controller.signal,
+      });
+      let payload;
+      try {
+        payload = await response.json();
+      } catch (error) {
+        throw new Error(`API returned invalid JSON: ${error.message}`);
+      }
+      if (!response.ok) {
+        const apiError = new Error(payload.error || `HTTP ${response.status}`);
+        apiError.status = response.status;
+        throw apiError;
+      }
+      return payload;
+    } catch (error) {
+      lastError = controller.signal.aborted
+        ? new Error("Request timed out after 3 seconds")
+        : error;
+      if (lastError.status && lastError.status < 500 && lastError.status !== 429) {
+        throw lastError;
+      }
+    } finally {
+      window.clearTimeout(timeout);
+    }
+    if (attempt < retries) await delay(250 * (2 ** attempt));
+  }
+  throw lastError;
+}
+
+function describeApiFailure(error) {
+  if (!navigator.onLine) {
+    return "This device reports no network connection.";
+  }
+  if (error.status) {
+    return `The API responded with HTTP ${error.status}: ${error.message}`;
+  }
+  if (location.protocol !== "https:") {
+    return "The dashboard is not using HTTPS. Open it through the hub's trusted local HTTPS address.";
+  }
+  return "The API request failed. The browser does not expose whether this is a refused connection, TLS trust failure, or browser policy block; inspect the browser console and run the curl check.";
+}
+
+async function testApiEndpoint() {
+  diagnosticsApi.textContent = "Testing...";
+  diagnosticsTls.textContent = "Testing...";
+  diagnosticsStore.textContent = "Testing...";
+  diagnosticsMessage.textContent = "";
+  try {
+    const health = await requestJson("/api/health", {}, 0);
+    diagnosticsApi.textContent = "Reachable";
+    diagnosticsTls.textContent = location.protocol === "https:"
+      ? "Browser accepted HTTPS certificate"
+      : "Not using HTTPS";
+    diagnosticsStream.textContent = "REST polling active; WebSocket is not configured";
+    diagnosticsStore.textContent = health.retention_store
+      ? `${health.retention_store.storage}; ${health.retention_store.frames_retained} retained`
+      : "Health endpoint did not report store details";
+    diagnosticsMessage.textContent = health.frames_total === 0
+      ? "API is healthy, but no telemetry frames have been received yet."
+      : `${health.frames_total} telemetry frames received.`;
+    await loadServerAliases();
+  } catch (error) {
+    diagnosticsApi.textContent = navigator.onLine ? "Request failed" : "Device offline";
+    diagnosticsTls.textContent = location.protocol === "https:"
+      ? "Current handshake could not be verified"
+      : "HTTPS is not in use";
+    diagnosticsStore.textContent = "Unavailable until API responds";
+    diagnosticsMessage.textContent = describeApiFailure(error);
+  }
+}
+
 function setConnection(status, message) {
   statusDot.classList.toggle("live", status === "live");
   statusDot.classList.toggle("error", status === "error");
   connectionStatus.textContent =
+    status === "replay" ? "Offline replay" :
     status === "live" ? "Receiving data" :
     status === "error" ? "Dashboard unavailable" : "Waiting for telemetry";
   lastSeen.textContent = message;
+}
+
+function drawEventMarkers(ctx, frames, left, top, width, height, orientation) {
+  if (!frames.length) return;
+  const frameTimes = frames.map((frame) =>
+    Date.parse(frame.received_at || frame.timestamp || ""),
+  );
+  const validTimes = frameTimes.filter(Number.isFinite);
+  if (!validTimes.length) return;
+  const firstTime = Math.min(...validTimes);
+  const lastTime = Math.max(...validTimes);
+  const duration = Math.max(1, lastTime - firstTime);
+  signalEvents.forEach((event) => {
+    const time = Date.parse(event.timestamp);
+    if (!Number.isFinite(time) || time < firstTime || time > lastTime) return;
+    const fraction = (time - firstTime) / duration;
+    const color = event.type === "anomaly" ? "#ff8c70" :
+      event.type === "receiver-drop" ? "#f5cf73" : "#79b8ff";
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = event.timestamp === selectedEventTime ? 2 : 1;
+    ctx.setLineDash(event.timestamp === selectedEventTime ? [] : [3, 3]);
+    ctx.beginPath();
+    if (orientation === "waterfall") {
+      const y = top + fraction * height;
+      ctx.moveTo(left, y);
+      ctx.lineTo(left + width, y);
+    } else {
+      const x = left + fraction * width;
+      ctx.moveTo(x, top);
+      ctx.lineTo(x, top + height);
+    }
+    ctx.stroke();
+    ctx.restore();
+  });
 }
 
 function drawChart(canvas, draw) {
@@ -98,6 +286,7 @@ function drawTrend(frames) {
 
     drawSeries("#79b8ff", (frame) => Math.max(0, Math.min(1, (0 - frame.rssi) / 100)));
     drawSeries("#ffba78", (frame) => 1 - Math.min(1, frame.variance / maxVariance));
+    drawEventMarkers(ctx, frames, left, top, plotWidth, plotHeight, "trend");
     ctx.fillStyle = "#9aabb4";
     ctx.fillText("oldest", left, height - 5);
     ctx.textAlign = "right";
@@ -201,6 +390,7 @@ function drawWaterfall(frames) {
       });
     });
 
+    drawEventMarkers(ctx, frames, left, top, plotWidth, plotHeight, "waterfall");
     ctx.fillStyle = "#9aabb4";
     ctx.font = "11px Segoe UI, sans-serif";
     ctx.fillText("earlier", 2, top + 10);
@@ -375,20 +565,7 @@ function isHostDashboard() {
 }
 
 async function nodeRequestApi(url, options) {
-  const response = await fetch(url, {
-    cache: "no-store",
-    ...options,
-  });
-  let result;
-  try {
-    result = await response.json();
-  } catch (error) {
-    throw new Error(`Invalid response from the dashboard: ${error.message}`);
-  }
-  if (!response.ok) {
-    throw new Error(result.error || `HTTP ${response.status}`);
-  }
-  return result;
+  return requestJson(url, options || {}, 0);
 }
 
 function showNodeToken(requestId, nodeId, token) {
@@ -485,26 +662,110 @@ async function refreshNodeRequests() {
   }
 }
 
+async function loadServerAliases() {
+  try {
+    const result = await requestJson("/api/mac-aliases", {}, 0);
+    const serverAliases = result.aliases || {};
+    const localAliases = macAliases;
+    macAliases = { ...serverAliases, ...localAliases };
+    saveStoredJson(MAC_ALIASES_STORAGE_KEY, macAliases);
+    const unsynced = Object.entries(localAliases).filter(
+      ([mac]) => !Object.prototype.hasOwnProperty.call(serverAliases, mac),
+    );
+    for (const [mac, alias] of unsynced) {
+      await requestJson(
+        "/api/mac-aliases",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mac, alias }),
+        },
+        0,
+      );
+    }
+    if (lastState) renderSources(lastState.observed_sources || []);
+  } catch (error) {
+    errorLabel.textContent = `MAC aliases could not be synced: ${error.message}`;
+  }
+}
+
+async function saveMacAlias(mac, input, button) {
+  const alias = input.value.trim();
+  button.disabled = true;
+  macAliases = { ...macAliases };
+  if (alias) macAliases[mac] = alias;
+  else delete macAliases[mac];
+  let savedLocally = false;
+  try {
+    saveStoredJson(MAC_ALIASES_STORAGE_KEY, macAliases);
+    savedLocally = true;
+    if (lastState) renderSources(lastState.observed_sources || []);
+    await requestJson(
+      "/api/mac-aliases",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mac, alias }),
+      },
+      0,
+    );
+    diagnosticsMessage.textContent = `Alias for ${mac} synced to the hub.`;
+  } catch (error) {
+    errorLabel.textContent = savedLocally
+      ? `Alias saved locally but not synced: ${error.message}`
+      : `Alias could not be saved locally: ${error.message}`;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function isRandomizedMac(mac) {
+  const firstOctet = String(mac || "").split(":")[0] || "";
+  return /^[0-9A-Fa-f][26AaEe]$/.test(firstOctet);
+}
+
 function renderSources(sources) {
   const body = document.querySelector("#sources-body");
   const count = document.querySelector("#source-count");
   body.replaceChildren();
-  count.textContent = `${sources.length} observed source${sources.length === 1 ? "" : "s"}`;
-  if (discoveryMode.value !== "observe" || !sources.length) {
+  const visibleSources = hideRandomizedMacs.checked
+    ? sources.filter((source) => !isRandomizedMac(source.tx_mac))
+    : sources;
+  count.textContent = `${visibleSources.length} observed source${visibleSources.length === 1 ? "" : "s"}`;
+  if (discoveryMode.value !== "observe" || !visibleSources.length) {
     const row = body.insertRow();
     addCell(
       row,
       discoveryMode.value === "observe"
-        ? "Waiting for ambient Wi-Fi traffic"
+        ? sources.length && hideRandomizedMacs.checked
+          ? "All observed transmitters are currently filtered"
+          : "Waiting for ambient Wi-Fi traffic"
         : "Choose “Show observed Wi-Fi transmitters” to view passive observations",
       "empty",
     );
     row.firstChild.colSpan = 4;
     return;
   }
-  sources.forEach((source) => {
+  visibleSources.forEach((source) => {
     const row = body.insertRow();
-    addCell(row, source.tx_name || source.tx_mac);
+    const aliasCell = row.insertCell();
+    const aliasEditor = document.createElement("div");
+    aliasEditor.className = "source-alias";
+    const aliasInput = document.createElement("input");
+    const mac = String(source.tx_mac || "").toUpperCase();
+    aliasInput.maxLength = 64;
+    aliasInput.value = macAliases[mac] || "";
+    aliasInput.placeholder = source.tx_name || mac;
+    aliasInput.setAttribute("aria-label", `Alias for ${mac}`);
+    const saveButton = document.createElement("button");
+    saveButton.type = "button";
+    saveButton.className = "approve-button";
+    saveButton.textContent = "Save";
+    saveButton.addEventListener("click", () =>
+      saveMacAlias(mac, aliasInput, saveButton),
+    );
+    aliasEditor.append(aliasInput, saveButton);
+    aliasCell.append(aliasEditor);
     const insightCell = row.insertCell();
     insightCell.className = `node-status${source.status === "change" ? " error" : ""}`;
     insightCell.textContent =
@@ -607,10 +868,443 @@ function renderDiscoveredDevices(devices, bodySelector, countSelector, emptyMess
   });
 }
 
+function addSignalEvent(type, description, timestamp, key = "") {
+  const eventTime = timestamp || new Date().toISOString();
+  const recentDuplicate = signalEvents.some((event) =>
+    event.type === type &&
+    event.key === key &&
+    Math.abs(Date.parse(event.timestamp) - Date.parse(eventTime)) < 10000,
+  );
+  if (recentDuplicate) return;
+  signalEvents.unshift({ type, description, timestamp: eventTime, key });
+  signalEvents = signalEvents.slice(0, MAX_LOCAL_EVENTS);
+  renderEventLog();
+}
+
+function renderEventLog() {
+  eventLog.replaceChildren();
+  eventCount.textContent = `${signalEvents.length} event${signalEvents.length === 1 ? "" : "s"}`;
+  if (!signalEvents.length) {
+    const empty = document.createElement("li");
+    empty.className = "empty";
+    empty.textContent = "No signal events recorded yet.";
+    eventLog.append(empty);
+    return;
+  }
+  signalEvents.forEach((event) => {
+    const item = document.createElement("li");
+    const timestamp = document.createElement("time");
+    timestamp.dateTime = event.timestamp;
+    timestamp.textContent = formatTime(event.timestamp);
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = event.description;
+    button.addEventListener("click", () => {
+      selectedEventTime = event.timestamp;
+      if (lastState) {
+        drawTrend(lastState.trend || []);
+        drawWaterfall(lastState.waterfall || []);
+      }
+    });
+    item.append(timestamp, button);
+    eventLog.append(item);
+  });
+}
+
+function resetEventSession() {
+  signalEvents = [];
+  selectedEventTime = null;
+  previousSourceMacs = null;
+  previousNodeOnline = new Map();
+  renderEventLog();
+}
+
+function trackSignalEvents(state) {
+  const receivedAt = state.last_received_at || new Date().toISOString();
+  const sources = state.observed_sources || [];
+  const currentMacs = new Set(sources.map((source) => String(source.tx_mac || "").toUpperCase()));
+  if (previousSourceMacs) {
+    currentMacs.forEach((mac) => {
+      if (mac && !previousSourceMacs.has(mac)) {
+        addSignalEvent("new-mac", `New transmitter ${mac}`, receivedAt, mac);
+      }
+    });
+  }
+  previousSourceMacs = currentMacs;
+
+  const currentNodeOnline = new Map(
+    (state.nodes || []).map((node) => [node.rx_node_id, Boolean(node.online)]),
+  );
+  previousNodeOnline.forEach((wasOnline, nodeId) => {
+    if (wasOnline && currentNodeOnline.get(nodeId) === false) {
+      addSignalEvent("receiver-drop", `Receiver ${nodeId} went offline`, receivedAt, nodeId);
+    }
+  });
+  previousNodeOnline = currentNodeOnline;
+
+  const latest = state.latest;
+  if (latest && isSignalAnomaly(latest)) {
+    addSignalEvent(
+      "anomaly",
+      `Motion/anomaly detected · variance ${Number(latest.variance).toFixed(2)}`,
+      latest.received_at || receivedAt,
+      latest.rx_node_id || "",
+    );
+  }
+}
+
+function isSignalAnomaly(frame) {
+  if (!baselineProfile) return false;
+  const varianceThreshold = baselineProfile.variance_mean +
+    3 * baselineProfile.variance_standard_deviation;
+  if (Number.isFinite(frame.variance) && frame.variance > varianceThreshold) return true;
+  if (!Array.isArray(frame.subcarriers)) return false;
+  return frame.subcarriers.some((value, index) => {
+    if (!Number.isFinite(value) || index >= baselineProfile.mean.length) return false;
+    const sigma = baselineProfile.standard_deviation[index] || 0;
+    return Math.abs(value - baselineProfile.mean[index]) > 3 * Math.max(sigma, 1e-6);
+  });
+}
+
+function collectCalibrationFrame(frame) {
+  if (!calibrationSession || !Array.isArray(frame.subcarriers)) return;
+  const key = `${frame.rx_node_id || ""}:${frame.timestamp_us || frame.received_at || ""}`;
+  if (calibrationSession.seen.has(key)) return;
+  calibrationSession.seen.add(key);
+  calibrationSession.frames.push({
+    subcarriers: frame.subcarriers,
+    variance: Number(frame.variance) || 0,
+  });
+}
+
+function finishCalibration() {
+  if (!calibrationSession) return;
+  const elapsed = (Date.now() - calibrationSession.startedAt) / 1000;
+  const frames = calibrationSession.frames;
+  calibrationSession = null;
+  window.clearInterval(calibrationTimer);
+  calibrationTimer = null;
+  calibrateButton.disabled = replayMode;
+  calibrationProgress.value = Math.min(30, elapsed);
+  if (frames.length < 8) {
+    calibrationCountdown.textContent =
+      `Calibration failed: only ${frames.length} unique frames arrived; keep the hub connected and retry.`;
+    renderBaselineStatus(lastState && lastState.latest);
+    return;
+  }
+  const bins = Math.min(...frames.map((frame) => frame.subcarriers.length));
+  const mean = [];
+  const standardDeviation = [];
+  for (let bin = 0; bin < bins; bin++) {
+    const values = frames.map((frame) => frame.subcarriers[bin]);
+    const average = values.reduce((sum, value) => sum + value, 0) / values.length;
+    const variance = values.reduce((sum, value) => sum + ((value - average) ** 2), 0) /
+      values.length;
+    mean.push(average);
+    standardDeviation.push(Math.sqrt(variance));
+  }
+  const varianceValues = frames.map((frame) => frame.variance);
+  const varianceMean = varianceValues.reduce((sum, value) => sum + value, 0) /
+    varianceValues.length;
+  const varianceStdDev = Math.sqrt(
+    varianceValues.reduce((sum, value) => sum + ((value - varianceMean) ** 2), 0) /
+      varianceValues.length,
+  );
+  baselineProfile = {
+    mean,
+    standard_deviation: standardDeviation,
+    variance_mean: varianceMean,
+    variance_standard_deviation: varianceStdDev,
+    sample_count: frames.length,
+    locked_at: new Date().toISOString(),
+  };
+  try {
+    saveStoredJson(BASELINE_STORAGE_KEY, baselineProfile);
+    calibrationCountdown.textContent =
+      `Baseline locked from ${frames.length} unique frames; motion threshold is μ + 3σ.`;
+  } catch (error) {
+    calibrationCountdown.textContent = `Baseline was calculated but could not be saved: ${error.message}`;
+  }
+  renderBaselineStatus(lastState && lastState.latest);
+}
+
+function renderBaselineStatus(latest) {
+  const badge = document.querySelector("#adaptive-status");
+  if (calibrationSession) {
+    badge.textContent = "Calibrating...";
+    badge.className = "status-badge calibrating";
+    return;
+  }
+  if (!baselineProfile) {
+    badge.textContent = "Uncalibrated";
+    badge.className = "status-badge";
+    return;
+  }
+  if (latest && isSignalAnomaly(latest)) {
+    badge.textContent = "Motion / Anomaly Detected";
+    badge.className = "status-badge anomaly";
+    return;
+  }
+  badge.textContent = "Baseline Locked (Quiet)";
+  badge.className = "status-badge locked";
+}
+
+function startCalibration() {
+  if (replayMode) {
+    calibrationCountdown.textContent = "Switch to live telemetry to record a 30-second baseline.";
+    return;
+  }
+  calibrationSession = {
+    startedAt: Date.now(),
+    frames: [],
+    seen: new Set(),
+  };
+  calibrateButton.disabled = true;
+  calibrationProgress.value = 0;
+  calibrationCountdown.textContent = "Keep the monitored room quiet during calibration.";
+  renderBaselineStatus(lastState && lastState.latest);
+  calibrationTimer = window.setInterval(() => {
+    const elapsed = (Date.now() - calibrationSession.startedAt) / 1000;
+    calibrationProgress.value = Math.min(30, elapsed);
+    calibrationCountdown.textContent =
+      `${Math.max(0, Math.ceil(30 - elapsed))} seconds remaining · ${calibrationSession.frames.length} unique frames`;
+    if (elapsed >= 30) finishCalibration();
+  }, 250);
+}
+
+function csvEscape(value) {
+  const text = value === null || value === undefined ? "" : String(value);
+  return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}
+
+function csvRecord(type, values) {
+  return [type, ...values].map(csvEscape).join(",");
+}
+
+function createExportCsv(snapshot) {
+  const columns = [
+    "record_type", "received_at", "rx_node_id", "tx_mac", "rssi",
+    "noise_floor", "variance", "subcarriers_json", "callbacks",
+    "queue_drops", "rate_limited", "http_failures", "espnow_queue_drops",
+    "server_accepted", "sensor_type", "value_milli", "unit", "sequence",
+    "source_mac",
+  ];
+  const lines = [columns.join(",")];
+  (snapshot.frames || []).forEach((frame) => {
+    lines.push(csvRecord("csi_frame", [
+      frame.received_at, frame.rx_node_id, frame.tx_mac, frame.rssi,
+      frame.noise_floor, frame.variance, JSON.stringify(frame.subcarriers || []),
+    ]));
+  });
+  (snapshot.capture_stats || []).forEach((stats) => {
+    lines.push(csvRecord("receiver_counters", [
+      "", stats.node_id, "", "", "", "", "", stats.callbacks,
+      stats.queue_drops, stats.rate_limited, stats.http_failures,
+      stats.espnow_queue_drops, stats.server_accepted,
+    ]));
+  });
+  (snapshot.sensor_readings || []).forEach((reading) => {
+    lines.push(csvRecord("sensor_reading", [
+      reading.received_at, reading.node_id, "", "", "", "", "", "",
+      "", "", "", "", "", reading.sensor_type, reading.value_milli,
+      reading.unit, reading.sequence, reading.source_mac,
+    ]));
+  });
+  return lines.join("\r\n");
+}
+
+function downloadText(content, type, filename) {
+  const url = URL.createObjectURL(new Blob([content], { type }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function exportSession(format) {
+  try {
+    const snapshot = replayMode
+      ? replayState
+      : await requestJson("/api/export", {}, 1);
+    const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+    if (format === "csv") {
+      downloadText(createExportCsv(snapshot), "text/csv;charset=utf-8", `wavewatcher-session-${timestamp}.csv`);
+    } else {
+      const records = [
+        ...(snapshot.frames || []).map((frame) => ({ record_type: "csi_frame", ...frame })),
+        ...(snapshot.capture_stats || []).map((item) => ({ record_type: "receiver_counters", ...item })),
+        ...(snapshot.sensor_readings || []).map((item) => ({ record_type: "sensor_reading", ...item })),
+      ];
+      downloadText(
+        records.map((record) => JSON.stringify(record)).join("\n"),
+        "application/x-ndjson;charset=utf-8",
+        `wavewatcher-session-${timestamp}.jsonl`,
+      );
+    }
+  } catch (error) {
+    errorLabel.textContent = `Session export failed: ${error.message}`;
+  }
+}
+
+function parseCsv(text) {
+  const rows = [];
+  let row = [];
+  let field = "";
+  let quoted = false;
+  for (let index = 0; index < text.length; index++) {
+    const character = text[index];
+    if (quoted && character === '"' && text[index + 1] === '"') {
+      field += '"';
+      index++;
+    } else if (character === '"') {
+      quoted = !quoted;
+    } else if (!quoted && character === ",") {
+      row.push(field);
+      field = "";
+    } else if (!quoted && (character === "\n" || character === "\r")) {
+      if (character === "\r" && text[index + 1] === "\n") index++;
+      row.push(field);
+      if (row.some((cell) => cell !== "")) rows.push(row);
+      row = [];
+      field = "";
+    } else {
+      field += character;
+    }
+  }
+  if (field || row.length) {
+    row.push(field);
+    if (row.some((cell) => cell !== "")) rows.push(row);
+  }
+  const headers = rows.shift() || [];
+  return rows.map((cells) =>
+    Object.fromEntries(headers.map((header, index) => [header, cells[index] || ""])),
+  );
+}
+
+function normalizeReplayFrame(frame) {
+  const subcarriers = Array.isArray(frame.subcarriers)
+    ? frame.subcarriers.map(Number).filter(Number.isFinite)
+    : [];
+  if (!subcarriers.length) return null;
+  return {
+    ...frame,
+    received_at: frame.received_at || frame.timestamp || new Date().toISOString(),
+    rx_node_id: frame.rx_node_id || frame.node_id || "recorded receiver",
+    tx_mac: frame.tx_mac || "",
+    rssi: Number(frame.rssi) || 0,
+    noise_floor: Number(frame.noise_floor) || 0,
+    variance: Number(frame.variance) || 0,
+    subcarriers,
+  };
+}
+
+function makeReplayState(records, original = {}) {
+  const frames = records.map(normalizeReplayFrame).filter(Boolean).slice(-1200);
+  if (!frames.length) throw new Error("The selected file contains no usable CSI subcarrier frames.");
+  const latest = frames[frames.length - 1];
+  const sourceMap = new Map();
+  frames.forEach((frame) => {
+    if (!frame.tx_mac) return;
+    const key = frame.tx_mac.toUpperCase();
+    const source = sourceMap.get(key) || {
+      tx_mac: key, tx_name: "", frames_observed: 0, rssi: frame.rssi,
+      last_received_at: frame.received_at, status: "learning",
+    };
+    source.frames_observed++;
+    source.rssi = frame.rssi;
+    source.last_received_at = frame.received_at;
+    sourceMap.set(key, source);
+  });
+  const nodesMap = new Map();
+  frames.forEach((frame) => {
+    const node = nodesMap.get(frame.rx_node_id) || {
+      rx_node_id: frame.rx_node_id, online: true, frames_buffered: 0, rssi: frame.rssi,
+    };
+    node.frames_buffered++;
+    node.rssi = frame.rssi;
+    nodesMap.set(frame.rx_node_id, node);
+  });
+  return {
+    status: "live",
+    latest,
+    frames_total: frames.length,
+    frames_per_second: 0,
+    trend: frames.slice(-120),
+    waterfall: frames.slice(-120),
+    nodes: [...nodesMap.values()],
+    observed_sources: [...sourceMap.values()],
+    capture_stats: original.capture_stats || [],
+    sensor_readings: original.sensor_readings || [],
+    ble_devices: [],
+    ap_clients: [],
+    last_received_at: latest.received_at,
+    insights: {},
+  };
+}
+
+async function loadReplayFile(file) {
+  if (file.size > 20 * 1024 * 1024) {
+    throw new Error("Replay files must be 20 MB or smaller.");
+  }
+  const text = await file.text();
+  let replay;
+  if (file.name.toLowerCase().endsWith(".csv")) {
+    const rows = parseCsv(text);
+    replay = makeReplayState(
+      rows.filter((row) => row.record_type === "csi_frame").map((row) => ({
+        ...row,
+        rssi: Number(row.rssi),
+        noise_floor: Number(row.noise_floor),
+        variance: Number(row.variance),
+        subcarriers: JSON.parse(row.subcarriers_json || "[]"),
+      })),
+      {
+        capture_stats: rows.filter((row) => row.record_type === "receiver_counters"),
+        sensor_readings: rows.filter((row) => row.record_type === "sensor_reading"),
+      },
+    );
+  } else {
+    let parsed;
+    if (file.name.toLowerCase().endsWith(".jsonl") || file.name.toLowerCase().endsWith(".ndjson")) {
+      parsed = text.split(/\r?\n/).filter((line) => line.trim()).map((line) => JSON.parse(line));
+    } else {
+      parsed = JSON.parse(text);
+    }
+    const original = Array.isArray(parsed) ? {} : parsed;
+    const records = Array.isArray(parsed)
+      ? parsed
+      : (parsed.frames || parsed.waterfall || []);
+    const frames = records.filter((record) =>
+      !record.record_type || record.record_type === "csi_frame",
+    );
+    replay = makeReplayState(frames, original);
+    if (Array.isArray(parsed) && parsed.some((item) => item.record_type)) {
+      replay.capture_stats = parsed.filter((item) => item.record_type === "receiver_counters");
+      replay.sensor_readings = parsed.filter((item) => item.record_type === "sensor_reading");
+    }
+  }
+  replayState = replay;
+  replayMode = true;
+  replayModeToggle.checked = true;
+  resetEventSession();
+  replayStatus.textContent = `Replay loaded: ${file.name} · ${replay.frames_total} CSI frames`;
+  setConnection("replay", "Offline replay · recorded measurements");
+  diagnosticsMessage.textContent = "Showing recorded data; this is not live telemetry.";
+  render(replay);
+}
+
 function render(state) {
   lastState = state;
+  trackSignalEvents(state);
+  if (calibrationSession) {
+    (state.waterfall || []).forEach(collectCalibrationFrame);
+  }
   const latest = state.latest;
   const insights = state.insights || {};
+  const crossNode = state.cross_node || {};
   const insightStatus =
     insights.status === "waiting" ? "Waiting for telemetry" :
     insights.status === "change" ? "Change detected" :
@@ -619,22 +1313,52 @@ function render(state) {
   setText("#adaptive-status", insightStatus);
   setText(
     "#adaptive-recommendation",
-    insights.recommendation || "Waiting for compatible CSI telemetry.",
+    baselineProfile
+      ? latest && isSignalAnomaly(latest)
+        ? "Subcarrier amplitude or variance exceeded the saved quiet-room μ + 3σ threshold."
+        : "Measured signal remains within the saved quiet-room baseline thresholds."
+      : insights.recommendation || "Waiting for compatible CSI telemetry.",
   );
   setText(
     "#adaptive-confidence",
-    typeof insights.confidence === "number"
+    baselineProfile
+      ? `Saved baseline: ${baselineProfile.sample_count} unique frames · per-subcarrier μ ± 3σ`
+      : typeof insights.confidence === "number"
       ? `Baseline sample coverage: ${Math.round(insights.confidence * 100)}%`
       : "Baseline coverage unavailable until real samples arrive.",
   );
+  const pairCorrelations = [];
+  Object.entries(crossNode.correlation_matrix || {}).forEach(([nodeId, row]) => {
+    Object.entries(row).forEach(([otherId, value]) => {
+      if (nodeId < otherId && Number.isFinite(value)) pairCorrelations.push(value);
+    });
+  });
+  const correlationNote = pairCorrelations.length
+    ? ` · max |r| ${Math.max(...pairCorrelations.map(Math.abs)).toFixed(2)}`
+    : "";
+  const crossNodeDescription = replayMode
+    ? "Offline replay does not include a live host cross-node classification."
+    : crossNode.status === "global_rf_interference"
+    ? `Global RF interference: simultaneous variance spikes on ${crossNode.spike_nodes.join(", ")}${correlationNote}.`
+    : crossNode.status === "localized_motion"
+    ? `Localized motion candidate: spike on ${crossNode.spike_nodes.join(", ")}${correlationNote}.`
+    : crossNode.status === "no_anomaly"
+    ? `${crossNode.active_nodes.length} receivers analyzed; no simultaneous variance spike${correlationNote}.`
+    : crossNode.status === "warming_up"
+    ? "Two or more receivers are present; waiting for overlapping time buckets."
+    : "Cross-node analysis requires at least two active receivers.";
+  setText("#cross-node-summary", crossNodeDescription);
+  renderBaselineStatus(latest);
   setText("#frames-total", state.frames_total.toLocaleString());
   setText("#frame-rate", state.frames_per_second.toFixed(1));
   setText("#rssi", latest ? String(latest.rssi) : "--");
   setText("#variance", latest ? latest.variance.toFixed(2) : "--");
   setText("#subcarrier-count", latest ? `${latest.subcarriers.length} bins` : "No sample");
   setConnection(
-    state.status,
-    state.last_received_at ? `Last frame ${formatTime(state.last_received_at)}` : "Waiting for telemetry",
+    replayMode ? "replay" : latest ? state.status : "waiting",
+    state.last_received_at
+      ? `${replayMode ? "Recorded frame" : "Last frame"} ${formatTime(state.last_received_at)}`
+      : replayMode ? "No recorded telemetry frames" : "API healthy; zero telemetry frames received",
   );
   drawTrend(state.trend);
   drawSpectrum(latest ? latest.subcarriers : []);
@@ -645,6 +1369,7 @@ function render(state) {
   renderFrames(state.trend);
   renderCaptureStats(state.capture_stats || []);
   renderSensorReadings(state.sensor_readings || []);
+  renderEventLog();
   renderDiscoveredDevices(
     state.ble_devices || [],
     "#ble-devices-body",
@@ -661,13 +1386,38 @@ function render(state) {
 }
 
 async function refresh() {
+  if (refreshInFlight || replayMode) return;
+  refreshInFlight = true;
   try {
-    const response = await fetch("/api/state", { cache: "no-store" });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    render(await response.json());
+    const state = await requestJson("/api/state", {}, 2);
+    if (replayMode) return;
+    refreshFailures = 0;
+    diagnosticsApi.textContent = "Reachable";
+    diagnosticsTls.textContent = location.protocol === "https:"
+      ? "Browser accepted HTTPS certificate"
+      : "Not using HTTPS";
+    diagnosticsStream.textContent = "REST polling active; WebSocket is not configured";
+    render(state);
+    if (!state.frames_total) {
+      diagnosticsMessage.textContent = "API is healthy, but no telemetry frames have been received yet.";
+    }
   } catch (error) {
+    refreshFailures++;
     setConnection("error", "Could not reach the dashboard API");
-    errorLabel.textContent = error.message;
+    errorLabel.textContent = describeApiFailure(error);
+    diagnosticsApi.textContent = navigator.onLine ? "Request failed" : "Device offline";
+    diagnosticsTls.textContent = location.protocol === "https:"
+      ? "Current handshake could not be verified"
+      : "HTTPS is not in use";
+    diagnosticsStore.textContent = "Unavailable until API responds";
+    diagnosticsMessage.textContent = describeApiFailure(error);
+  } finally {
+    refreshInFlight = false;
+    window.clearTimeout(refreshTimer);
+    const wait = refreshFailures
+      ? Math.min(30000, 1000 * (2 ** Math.min(refreshFailures - 1, 5)))
+      : 1000;
+    refreshTimer = window.setTimeout(refresh, wait);
   }
 }
 
@@ -716,6 +1466,74 @@ discoveryMode.addEventListener("change", () => {
     renderSources(lastState.observed_sources || []);
   }
 });
+
+hideRandomizedMacs.checked = localStorage.getItem(HIDE_RANDOMIZED_MACS_KEY) === "true";
+hideRandomizedMacs.addEventListener("change", () => {
+  localStorage.setItem(HIDE_RANDOMIZED_MACS_KEY, String(hideRandomizedMacs.checked));
+  if (lastState) renderSources(lastState.observed_sources || []);
+});
+
+calibrateButton.addEventListener("click", startCalibration);
+clearBaselineButton.addEventListener("click", () => {
+  try {
+    localStorage.removeItem(BASELINE_STORAGE_KEY);
+    baselineProfile = null;
+    calibrationProgress.value = 0;
+    calibrationCountdown.textContent = "Saved baseline cleared.";
+    if (lastState) renderBaselineStatus(lastState.latest);
+  } catch (error) {
+    errorLabel.textContent = `Could not clear the saved baseline: ${error.message}`;
+  }
+});
+
+testApiButton.addEventListener("click", testApiEndpoint);
+diagnosticCurl.textContent =
+  `curl.exe -k -i "${new URL("/api/health", window.location.href).href}"`;
+copyDiagnosticCurlButton.addEventListener("click", async () => {
+  try {
+    if (!navigator.clipboard) throw new Error("Clipboard access is unavailable");
+    await navigator.clipboard.writeText(diagnosticCurl.textContent);
+    diagnosticsMessage.textContent = "curl verification command copied.";
+  } catch (error) {
+    diagnosticsMessage.textContent = `Could not copy command: ${error.message}`;
+  }
+});
+
+replayModeToggle.addEventListener("change", () => {
+  if (!replayModeToggle.checked) {
+    replayMode = false;
+    replayState = null;
+    resetEventSession();
+    replayFileInput.value = "";
+    replayStatus.textContent = "Live telemetry mode";
+    refresh();
+    return;
+  }
+  replayFileInput.click();
+});
+replayFileInput.addEventListener("change", async () => {
+  const file = replayFileInput.files && replayFileInput.files[0];
+  if (!file) {
+    replayModeToggle.checked = false;
+    return;
+  }
+  try {
+    await loadReplayFile(file);
+  } catch (error) {
+    replayMode = false;
+    replayState = null;
+    replayModeToggle.checked = false;
+    replayFileInput.value = "";
+    replayStatus.textContent = `Replay could not be loaded: ${error.message}`;
+    errorLabel.textContent = replayStatus.textContent;
+    refresh();
+  }
+});
+replayFileInput.addEventListener("cancel", () => {
+  replayModeToggle.checked = false;
+});
+document.querySelector("#export-csv").addEventListener("click", () => exportSession("csv"));
+document.querySelector("#export-jsonl").addEventListener("click", () => exportSession("jsonl"));
 
 wifiSetupLink.addEventListener("click", () => {
   wifiSetupStatus.textContent =
@@ -840,5 +1658,5 @@ if ("serviceWorker" in navigator && window.isSecureContext) {
   });
 }
 
+testApiEndpoint();
 refresh();
-window.setInterval(refresh, 1000);

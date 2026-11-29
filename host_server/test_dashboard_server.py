@@ -7,11 +7,13 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 
 from host_server.dashboard_server import (
     DashboardServer,
     FrameStore,
+    _cross_node_signal_summary,
     validate_espnow_packets,
 )
 
@@ -673,6 +675,113 @@ class DashboardServerTests(unittest.TestCase):
             }
             self.assertEqual(request_statuses["sensor-node-3"], "approved")
             self.assertEqual(request_statuses["sensor-node-4"], "denied")
+            restored_store.close()
+
+    def test_api_health_and_export_include_storage_and_raw_frame_buffer(self):
+        self.server.frame_store.add(sample_frame())
+
+        with urllib.request.urlopen(f"{self.base_url}/api/health", timeout=2) as response:
+            health = json.load(response)
+        self.assertEqual(health["status"], "ok")
+        self.assertEqual(health["retention_store"]["storage"], "memory")
+
+        with urllib.request.urlopen(f"{self.base_url}/api/export", timeout=2) as response:
+            exported = json.load(response)
+        self.assertEqual(len(exported["frames"]), 1)
+        self.assertEqual(
+            exported["frames"][0]["subcarriers"],
+            sample_frame()["subcarriers"],
+        )
+        self.assertNotIn("_received_monotonic", exported["frames"][0])
+
+    def test_cross_node_summary_correlates_shared_spikes(self):
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp()
+        values = [1, 2, 3, 2, 1, 2, 3, 2, 1, 50]
+        frames = []
+        for node_id, node_values in (
+            ("receiver-a", values),
+            ("receiver-b", values),
+        ):
+            for index, value in enumerate(node_values):
+                received_at = datetime.fromtimestamp(
+                    now - (len(values) - index - 1) * 0.5,
+                    timezone.utc,
+                ).isoformat()
+                frames.append(
+                    {
+                        "rx_node_id": node_id,
+                        "received_at": received_at,
+                        "variance": value,
+                    }
+                )
+
+        global_result = _cross_node_signal_summary(frames, now)
+        self.assertEqual(global_result["status"], "global_rf_interference")
+        self.assertEqual(
+            global_result["correlation_matrix"]["receiver-a"]["receiver-b"],
+            1.0,
+        )
+
+        frames[-1]["variance"] = 2
+        localized_result = _cross_node_signal_summary(frames, now)
+        self.assertEqual(localized_result["status"], "localized_motion")
+        self.assertEqual(localized_result["spike_nodes"], ["receiver-a"])
+
+    def test_mac_aliases_require_same_origin_https_and_persist(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = FrameStore(Path(directory) / "telemetry.sqlite3")
+            server = DashboardServer(
+                ("127.0.0.1", 0),
+                frame_store=store,
+                tls_enabled=True,
+                require_tls_for_ingest=True,
+            )
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            endpoint = f"http://127.0.0.1:{server.server_port}/api/mac-aliases"
+            body = json.dumps(
+                {"mac": "AA:BB:CC:DD:EE:FF", "alias": "Kitchen router"}
+            ).encode("utf-8")
+            try:
+                cross_origin = urllib.request.Request(
+                    endpoint,
+                    data=body,
+                    headers={
+                        "Content-Type": "application/json",
+                        "Origin": "https://attacker.example",
+                    },
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as context:
+                    urllib.request.urlopen(cross_origin, timeout=2)
+                self.assertEqual(context.exception.code, 403)
+                context.exception.close()
+
+                request = urllib.request.Request(
+                    endpoint,
+                    data=body,
+                    headers={
+                        "Content-Type": "application/json",
+                        "Origin": f"https://127.0.0.1:{server.server_port}",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(request, timeout=2) as response:
+                    self.assertTrue(json.load(response)["saved"])
+                with urllib.request.urlopen(endpoint, timeout=2) as response:
+                    aliases = json.load(response)["aliases"]
+                self.assertEqual(aliases["AA:BB:CC:DD:EE:FF"], "Kitchen router")
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
+                store.close()
+
+            restored_store = FrameStore(Path(directory) / "telemetry.sqlite3")
+            self.assertEqual(
+                restored_store.mac_aliases()["AA:BB:CC:DD:EE:FF"],
+                "Kitchen router",
+            )
             restored_store.close()
 
 

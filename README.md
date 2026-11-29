@@ -170,6 +170,31 @@ ESP32 must be on the home network to send telemetry; setup-AP-only mode is for
 configuration. If the host's IP or certificate changes, update the receiver
 configuration and re-provision its trusted CA before rebuilding/flashing.
 
+The dashboard's connection drawer checks `/api/health`, reports storage and
+telemetry status, and provides a `curl.exe -k` diagnostic command. The browser
+uses same-origin REST polling with a 3-second timeout and bounded exponential
+backoff; this server does not currently provide WebSocket streaming. Browser
+`fetch()` errors do not reliably distinguish an untrusted certificate from a
+refused connection or browser policy failure, so use the direct HTTPS endpoint
+and curl diagnostic to investigate those cases. A healthy API with no received
+frames is reported separately from an API request failure.
+
+Dashboard-only tools include a 30-second quiet-room calibration (per-subcarrier
+mean and standard deviation saved in that browser's local storage), event markers
+for observed anomalies, receiver drops, and newly seen transmitter MACs, and
+editable MAC aliases stored locally and synced to the host. The optional
+randomized-MAC filter uses the requested first-octet nibble heuristic and is not
+an identity or privacy inference. Export CSV or JSONL for retained CSI frames, reported
+receiver counters, and ESP-NOW sensor readings; those exports can be loaded in
+Offline replay without connecting hardware. Replay displays recorded values and
+is explicitly labeled as offline; it does not generate simulated measurements.
+The calibration and event log are browser-local dashboard analysis, not a model
+running on the ESP32. With at least two receivers and overlapping host-received
+variance buckets, the host also reports rolling pairwise correlation and labels
+simultaneous spikes as global RF interference or a single-receiver spike as a
+localized-motion candidate. This is a signal classification, not a location
+estimate.
+
 ### Discovery and Bluetooth limits
 
 The Wi-Fi transmitter list is passive: it contains transmitters from Wi-Fi
@@ -219,6 +244,16 @@ channel coverage requires dedicated additional receivers and still only
 reports transmissions those receivers actually receive. Telemetry ingestion
 and dashboard state require HTTPS and paired-node tokens; do not forward
 dashboard ports to the internet.
+
+The host does not yet apply HT20/HT40 null- and guard-subcarrier masks or SNR
+weighting: the current firmware payload sends a fixed 96-amplitude array without
+enough packet-layout metadata to identify those bins reliably. Do not infer a
+universal mask from array length alone. Automatic UDP/ICMP stimulation is also
+not used; it changes network traffic and cannot guarantee CSI-compatible
+responses. The existing BLE service exposes status and role control only; it
+does not transmit Wi-Fi credentials or provide OTA updates. Credential
+provisioning and OTA require an authenticated, encrypted protocol and explicit
+owner consent before implementation.
 
 The BLE build uses a larger single-app partition table than earlier firmware.
 Flashing a build with this partition layout also updates the partition table;

@@ -21,12 +21,43 @@
         <p class="subtitle">Ambient Wi-Fi sensing and sensor network</p>
       </div>
       <div class="connection">
-        <span id="status-dot" class="status-dot"></span>
-        <span id="connection-status">Connecting</span>
-        <span id="last-seen" class="muted">Waiting for telemetry</span>
+        <details id="connection-diagnostics" class="diagnostics-drawer">
+          <summary class="diagnostics-summary">
+            <span id="status-dot" class="status-dot"></span>
+            <span id="connection-status">Connecting</span>
+            <span id="last-seen" class="muted">Waiting for telemetry</span>
+          </summary>
+          <div class="diagnostics-content">
+            <dl class="diagnostic-grid">
+              <div><dt>API Reachability</dt><dd id="diag-api">Checking...</dd></div>
+              <div><dt>TLS Handshake</dt><dd id="diag-tls">Checking...</dd></div>
+              <div><dt>WebSocket Stream</dt><dd id="diag-stream">REST polling active</dd></div>
+              <div><dt>Retention Store</dt><dd id="diag-store">Checking...</dd></div>
+            </dl>
+            <button id="test-api-endpoint" class="connect-button" type="button">
+              Test API Endpoint
+            </button>
+            <pre id="diagnostic-curl" class="diagnostic-command"></pre>
+            <button id="copy-diagnostic-curl" class="approve-button" type="button">
+              Copy curl command
+            </button>
+            <p id="diagnostic-message" class="metric-note" role="status"></p>
+          </div>
+        </details>
+        <div class="header-tools">
+          <label class="replay-toggle" for="replay-mode">
+            <input id="replay-mode" type="checkbox">
+            Offline replay
+          </label>
+          <input id="replay-file" type="file" accept=".jsonl,.ndjson,.csv,.json"
+            hidden>
+          <span id="replay-status" class="metric-note">Live telemetry mode</span>
+          <button id="export-csv" class="install-button" type="button">Export CSV</button>
+          <button id="export-jsonl" class="install-button" type="button">Export JSONL</button>
         <button id="install-app" class="install-button" type="button" hidden>
           Install app
         </button>
+        </div>
       </div>
     </header>
 
@@ -161,7 +192,7 @@
             <p class="eyebrow">LOCAL ADAPTIVE SIGNAL CHECK</p>
             <h2>Adaptive signal analysis</h2>
           </div>
-          <span id="adaptive-status" class="muted">Waiting for samples</span>
+          <span id="adaptive-status" class="status-badge">Uncalibrated</span>
         </div>
         <p id="adaptive-recommendation" class="control-description">
           Waiting for compatible CSI telemetry.
@@ -169,6 +200,19 @@
         <p id="adaptive-confidence" class="metric-note">
           Baseline coverage unavailable until real samples arrive.
         </p>
+        <p id="cross-node-summary" class="metric-note">
+          Cross-node analysis requires at least two receivers with overlapping measurements.
+        </p>
+        <div class="calibration-controls">
+          <button id="calibrate-baseline" class="connect-button" type="button">
+            Record Empty Room Baseline (30s)
+          </button>
+          <progress id="calibration-progress" max="30" value="0"></progress>
+          <span id="calibration-countdown" class="metric-note">Uncalibrated</span>
+          <button id="clear-baseline" class="install-button" type="button">
+            Clear saved baseline
+          </button>
+        </div>
       </article>
     </section>
 
@@ -309,6 +353,13 @@
       </article>
     </section>
 
+    <details id="event-log-drawer" class="panel event-log-drawer">
+      <summary>Event log <span id="event-count" class="muted">0 events</span></summary>
+      <ol id="event-log" class="event-log-list">
+        <li class="empty">No signal events recorded yet.</li>
+      </ol>
+    </details>
+
     <section class="lower-grid">
       <article class="panel">
         <div class="panel-heading">
@@ -336,6 +387,10 @@
           </div>
           <span id="source-count" class="muted">No sources</span>
         </div>
+        <label class="filter-toggle" for="hide-randomized-macs">
+          <input id="hide-randomized-macs" type="checkbox">
+          Hide Locally Administered (Randomized) MACs
+        </label>
         <div class="table-wrap">
           <table>
             <thead>
