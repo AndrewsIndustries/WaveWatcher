@@ -1,8 +1,10 @@
 import json
 import hmac
+import ipaddress
 import math
 import os
 import re
+import secrets
 import sqlite3
 import statistics
 import ssl
@@ -27,6 +29,8 @@ MAX_STORED_FRAMES = 1200
 MAX_STORED_SENSOR_READINGS = 2000
 MAX_WATERFALL_FRAMES = 120
 MAX_TREND_POINTS = 180
+MAX_PENDING_NODE_REQUESTS = 64
+MAX_NODE_REQUESTS_PER_MINUTE = 5
 BASELINE_MIN_FRAMES = 8
 BASELINE_WINDOW_FRAMES = 30
 LIVE_WINDOW_SECONDS = 5.0
@@ -376,6 +380,7 @@ class FrameStore:
         self._stored_count = 0
         self._node_stats = {}
         self._node_discovery = {}
+        self._node_requests = []
         self._sensor_sequences = {}
         self._sensor_readings = deque(maxlen=MAX_STORED_SENSOR_READINGS)
         self._database = None
@@ -405,6 +410,16 @@ class FrameStore:
                 "CREATE TABLE IF NOT EXISTS node_discovery ("
                 "node_id TEXT PRIMARY KEY, ble_devices TEXT NOT NULL, "
                 "ap_clients TEXT NOT NULL, updated_at TEXT NOT NULL)"
+            )
+            self._database.execute(
+                "CREATE TABLE IF NOT EXISTS node_access_requests ("
+                "request_id TEXT PRIMARY KEY, node_id TEXT NOT NULL, "
+                "display_name TEXT NOT NULL, status TEXT NOT NULL, "
+                "created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+            )
+            self._database.execute(
+                "CREATE INDEX IF NOT EXISTS node_access_requests_created_at "
+                "ON node_access_requests(created_at)"
             )
             self._database.execute(
                 "CREATE TABLE IF NOT EXISTS sensor_node_sequences ("
@@ -465,6 +480,10 @@ class FrameStore:
         )
         self._database.execute(
             "DELETE FROM sensor_readings WHERE received_at < ?",
+            (cutoff_text,),
+        )
+        self._database.execute(
+            "DELETE FROM node_access_requests WHERE created_at < ?",
             (cutoff_text,),
         )
         self._database.commit()
@@ -824,6 +843,146 @@ class FrameStore:
                 self._database.close()
                 self._database = None
 
+    def request_node_access(self, node_id, display_name):
+        with self._lock:
+            if self._database:
+                existing = self._database.execute(
+                    "SELECT request_id, node_id, display_name, status, created_at "
+                    "FROM node_access_requests WHERE node_id = ? AND status = 'pending' "
+                    "ORDER BY created_at DESC LIMIT 1",
+                    (node_id,),
+                ).fetchone()
+                if existing:
+                    return dict(
+                        zip(
+                            ("request_id", "node_id", "display_name", "status", "created_at"),
+                            existing,
+                        )
+                    )
+                pending_count = self._database.execute(
+                    "SELECT COUNT(*) FROM node_access_requests WHERE status = 'pending'"
+                ).fetchone()[0]
+                if pending_count >= MAX_PENDING_NODE_REQUESTS:
+                    raise OverflowError("Too many pending node access requests")
+                request = {
+                    "request_id": secrets.token_hex(16),
+                    "node_id": node_id,
+                    "display_name": display_name,
+                    "status": "pending",
+                    "created_at": datetime.now(timezone.utc).isoformat(
+                        timespec="seconds"
+                    ),
+                }
+                self._database.execute(
+                    "INSERT INTO node_access_requests "
+                    "(request_id, node_id, display_name, status, created_at, updated_at) "
+                    "VALUES (?, ?, ?, 'pending', ?, ?)",
+                    (
+                        request["request_id"],
+                        node_id,
+                        display_name,
+                        request["created_at"],
+                        request["created_at"],
+                    ),
+                )
+                self._database.commit()
+                return request
+
+            existing = next(
+                (
+                    request
+                    for request in reversed(self._node_requests)
+                    if request["node_id"] == node_id
+                    and request["status"] == "pending"
+                ),
+                None,
+            )
+            if existing:
+                return dict(existing)
+            pending_count = sum(
+                request["status"] == "pending" for request in self._node_requests
+            )
+            if pending_count >= MAX_PENDING_NODE_REQUESTS:
+                raise OverflowError("Too many pending node access requests")
+            request = {
+                "request_id": secrets.token_hex(16),
+                "node_id": node_id,
+                "display_name": display_name,
+                "status": "pending",
+                "created_at": datetime.now(timezone.utc).isoformat(
+                    timespec="seconds"
+                ),
+            }
+            self._node_requests.append(request)
+            return dict(request)
+
+    def node_access_requests(self):
+        with self._lock:
+            if self._database:
+                rows = self._database.execute(
+                    "SELECT request_id, node_id, display_name, status, created_at "
+                    "FROM node_access_requests ORDER BY created_at DESC LIMIT 100"
+                ).fetchall()
+                keys = ("request_id", "node_id", "display_name", "status", "created_at")
+                return [dict(zip(keys, row)) for row in rows]
+            return [dict(request) for request in reversed(self._node_requests[-100:])]
+
+    def get_node_access_request(self, request_id):
+        with self._lock:
+            if self._database:
+                row = self._database.execute(
+                    "SELECT request_id, node_id, display_name, status, created_at "
+                    "FROM node_access_requests WHERE request_id = ?",
+                    (request_id,),
+                ).fetchone()
+                if not row:
+                    return None
+                return dict(
+                    zip(
+                        ("request_id", "node_id", "display_name", "status", "created_at"),
+                        row,
+                    )
+                )
+            request = next(
+                (
+                    item
+                    for item in self._node_requests
+                    if item["request_id"] == request_id
+                ),
+                None,
+            )
+            return dict(request) if request else None
+
+    def resolve_node_access_request(self, request_id, status):
+        if status not in ("approved", "denied"):
+            raise ValueError("Invalid node request status")
+        with self._lock:
+            if self._database:
+                cursor = self._database.execute(
+                    "UPDATE node_access_requests SET status = ?, updated_at = ? "
+                    "WHERE request_id = ? AND status = 'pending'",
+                    (
+                        status,
+                        datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                        request_id,
+                    ),
+                )
+                self._database.commit()
+                return cursor.rowcount == 1
+            request = next(
+                (
+                    item
+                    for item in self._node_requests
+                    if item["request_id"] == request_id
+                    and item["status"] == "pending"
+                ),
+                None,
+            )
+            if not request:
+                return False
+            request["status"] = status
+            return True
+
     @staticmethod
     def _summary(frame):
         return {
@@ -1003,20 +1162,164 @@ class DashboardServer(ThreadingHTTPServer):
         address,
         frame_store=None,
         node_tokens=None,
+        node_tokens_file=None,
+        node_tokens_lock=None,
         require_auth=False,
         require_tls_for_ingest=False,
         tls_enabled=False,
     ):
         self.frame_store = frame_store or FrameStore()
-        self.node_tokens = node_tokens or {}
+        self.node_tokens = node_tokens if node_tokens is not None else {}
+        self.node_tokens_file = Path(node_tokens_file) if node_tokens_file else None
+        self.node_tokens_lock = node_tokens_lock or threading.RLock()
+        self.node_request_attempts = {}
+        self.node_request_attempts_lock = threading.Lock()
         self.require_auth = require_auth
         self.require_tls_for_ingest = require_tls_for_ingest
         self.tls_enabled = tls_enabled
         super().__init__(address, DashboardHandler)
 
+    def allow_node_request(self, address):
+        now = time.monotonic()
+        with self.node_request_attempts_lock:
+            recent = [
+                attempt
+                for attempt in self.node_request_attempts.get(address, [])
+                if now - attempt < 60
+            ]
+            if len(recent) >= MAX_NODE_REQUESTS_PER_MINUTE:
+                self.node_request_attempts[address] = recent
+                return False
+            recent.append(now)
+            self.node_request_attempts[address] = recent
+            return True
+
+    def persist_node_tokens(self, tokens):
+        if not self.node_tokens_file:
+            raise RuntimeError("Node credential storage is read-only")
+        self.node_tokens_file.parent.mkdir(parents=True, exist_ok=True)
+        temporary_path = self.node_tokens_file.with_name(
+            self.node_tokens_file.name + "." + secrets.token_hex(8) + ".tmp"
+        )
+        try:
+            with temporary_path.open("x", encoding="utf-8") as token_file:
+                json.dump(tokens, token_file, indent=2, sort_keys=True)
+                token_file.write("\n")
+            os.replace(temporary_path, self.node_tokens_file)
+        finally:
+            try:
+                temporary_path.unlink()
+            except FileNotFoundError:
+                pass
+
+    def approve_node_access_request(self, request_id):
+        request = self.frame_store.get_node_access_request(request_id)
+        if not request:
+            raise LookupError("Node access request was not found")
+        if request["status"] != "pending":
+            raise ValueError("Node access request is no longer pending")
+
+        with self.node_tokens_lock:
+            if request["node_id"] in self.node_tokens:
+                raise ValueError("This node already has a credential")
+            token = secrets.token_hex(32)
+            original_tokens = dict(self.node_tokens)
+            updated_tokens = dict(original_tokens)
+            updated_tokens[request["node_id"]] = token
+            self.persist_node_tokens(updated_tokens)
+            try:
+                resolved = self.frame_store.resolve_node_access_request(
+                    request_id,
+                    "approved",
+                )
+            except sqlite3.Error:
+                self.persist_node_tokens(original_tokens)
+                raise
+            if not resolved:
+                self.persist_node_tokens(original_tokens)
+                raise ValueError("Node access request is no longer pending")
+            self.node_tokens.clear()
+            self.node_tokens.update(updated_tokens)
+            return request, token
+
 
 class DashboardHandler(BaseHTTPRequestHandler):
     server_version = "WaveWatcherHubDashboard/1.0"
+
+    def _node_token_snapshot(self):
+        with self.server.node_tokens_lock:
+            return dict(self.server.node_tokens)
+
+    def _read_json_body(self, max_size):
+        content_length = self.headers.get("Content-Length")
+        try:
+            body_size = int(content_length)
+        except (TypeError, ValueError):
+            self._send_json(
+                HTTPStatus.LENGTH_REQUIRED,
+                {"error": "Content-Length required"},
+            )
+            return None
+        if body_size <= 0:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "request body is empty"})
+            return None
+        if body_size > max_size:
+            self._send_json(
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                {"error": "request body too large"},
+            )
+            return None
+        body = self.rfile.read(body_size)
+        if len(body) != body_size:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": "incomplete request body"},
+            )
+            return None
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid JSON body"})
+            return None
+        if not isinstance(payload, dict):
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": "JSON body must be an object"},
+            )
+            return None
+        return payload
+
+    def _is_local_approver(self):
+        try:
+            address = ipaddress.ip_address(self.client_address[0])
+        except ValueError:
+            return False
+        return self.server.tls_enabled and address.is_loopback
+
+    def _is_same_origin_request(self):
+        origin = self.headers.get("Origin")
+        host = self.headers.get("Host")
+        if not origin or not host:
+            return False
+        try:
+            parsed_origin = urlsplit(origin)
+        except ValueError:
+            return False
+        return (
+            parsed_origin.scheme == "https"
+            and parsed_origin.netloc.casefold() == host.casefold()
+        )
+
+    def _require_local_approver(self):
+        if self._is_local_approver() and (
+            self.command != "POST" or self._is_same_origin_request()
+        ):
+            return True
+        self._send_json(
+            HTTPStatus.FORBIDDEN,
+            {"error": "Node access decisions are available only on the host over HTTPS"},
+        )
+        return False
 
     def _send_json(self, status, payload):
         body = json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
@@ -1063,6 +1366,45 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
 
+        if path == "/api/node-requests":
+            if not self._require_local_approver():
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                {"requests": self.server.frame_store.node_access_requests()},
+            )
+            return
+
+        token_match = re.fullmatch(
+            r"/api/node-requests/([0-9a-f]{32})/token",
+            path,
+        )
+        if token_match:
+            if not self._require_local_approver():
+                return
+            request = self.server.frame_store.get_node_access_request(
+                token_match.group(1)
+            )
+            if not request or request["status"] != "approved":
+                self._send_json(
+                    HTTPStatus.NOT_FOUND,
+                    {"error": "Approved node credential was not found"},
+                )
+                return
+            with self.server.node_tokens_lock:
+                token = self.server.node_tokens.get(request["node_id"])
+            if not token:
+                self._send_json(
+                    HTTPStatus.NOT_FOUND,
+                    {"error": "Approved node credential was not found"},
+                )
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                {"node_id": request["node_id"], "token": token},
+            )
+            return
+
         if path == "/api/state":
             if self.server.require_tls_for_ingest and not self.server.tls_enabled:
                 self._send_json(
@@ -1092,6 +1434,121 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlsplit(self.path).path
+        if path == "/api/node-requests":
+            if not self.server.tls_enabled or not self._is_same_origin_request():
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"error": "Node access requests require same-origin HTTPS"},
+                )
+                return
+            if not self.server.allow_node_request(self.client_address[0]):
+                self._send_json(
+                    HTTPStatus.TOO_MANY_REQUESTS,
+                    {"error": "Too many node access requests; wait one minute"},
+                )
+                return
+            payload = self._read_json_body(4096)
+            if payload is None:
+                return
+            node_id = payload.get("node_id")
+            display_name = payload.get("display_name", "")
+            if not isinstance(node_id, str) or not NODE_ID_PATTERN.fullmatch(node_id):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "node_id must be 1-64 letters, digits, dot, underscore, or hyphen"},
+                )
+                return
+            if (
+                not isinstance(display_name, str)
+                or len(display_name) > 64
+                or any(ord(character) < 32 for character in display_name)
+            ):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "display_name must be at most 64 printable characters"},
+                )
+                return
+            if payload.get("consent") is not True:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "The device owner must explicitly request access"},
+                )
+                return
+            with self.server.node_tokens_lock:
+                already_paired = node_id in self.server.node_tokens
+            if already_paired:
+                self._send_json(
+                    HTTPStatus.CONFLICT,
+                    {"error": "This node already has a credential"},
+                )
+                return
+            try:
+                request = self.server.frame_store.request_node_access(
+                    node_id,
+                    display_name.strip(),
+                )
+            except OverflowError as error:
+                self._send_json(
+                    HTTPStatus.TOO_MANY_REQUESTS,
+                    {"error": str(error)},
+                )
+                return
+            self._send_json(HTTPStatus.ACCEPTED, request)
+            return
+
+        review_match = re.fullmatch(
+            r"/api/node-requests/([0-9a-f]{32})/(approve|deny)",
+            path,
+        )
+        if review_match:
+            if not self._require_local_approver():
+                return
+            request_id, action = review_match.groups()
+            if action == "deny":
+                request = self.server.frame_store.get_node_access_request(request_id)
+                if not request:
+                    self._send_json(
+                        HTTPStatus.NOT_FOUND,
+                        {"error": "Node access request was not found"},
+                    )
+                    return
+                if not self.server.frame_store.resolve_node_access_request(
+                    request_id,
+                    "denied",
+                ):
+                    self._send_json(
+                        HTTPStatus.CONFLICT,
+                        {"error": "Node access request is no longer pending"},
+                    )
+                    return
+                self._send_json(HTTPStatus.OK, {"status": "denied"})
+                return
+            try:
+                request, token = self.server.approve_node_access_request(request_id)
+            except LookupError as error:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": str(error)})
+                return
+            except ValueError as error:
+                self._send_json(HTTPStatus.CONFLICT, {"error": str(error)})
+                return
+            except RuntimeError as error:
+                self._send_json(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {"error": str(error)},
+                )
+                return
+            except OSError:
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {"error": "Could not persist the node credential"},
+                )
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                {"status": "approved", "node_id": request["node_id"], "token": token},
+            )
+            return
+
         if path not in ("/api/ingest/csi", "/api/ingest/csi/batch"):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
             return
@@ -1143,7 +1600,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 ):
                     raise ValueError("gateway_node_id is invalid")
                 sensor_packets = validate_espnow_packets(
-                    payload.get("espnow_packets"), self.server.node_tokens
+                    payload.get("espnow_packets"),
+                    self._node_token_snapshot(),
                 )
                 if not frames and not sensor_packets:
                     raise ValueError("batch must contain frames or ESP-NOW packets")
@@ -1180,7 +1638,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
         if self.server.require_auth:
             supplied = self.headers.get("Authorization", "")
-            expected = self.server.node_tokens.get(node_id)
+            with self.server.node_tokens_lock:
+                expected = self.server.node_tokens.get(node_id)
             if (
                 not expected
                 or not supplied.startswith("Bearer ")
@@ -1243,6 +1702,7 @@ def main():
         os.environ.get("WAVEWATCHER_NODE_TOKENS_FILE", str(default_token_file))
     )
     token_value = os.environ.get("WAVEWATCHER_NODE_TOKENS")
+    writable_token_file = token_file if token_value is None else None
     if token_value is None:
         try:
             token_value = token_file.read_text(encoding="utf-8")
@@ -1294,10 +1754,13 @@ def main():
             database_path = str(Path(state_home) / "WaveWatcher" / "telemetry.sqlite3")
 
     store = FrameStore(database_path, retention_days)
+    node_tokens_lock = threading.RLock()
     http_server = DashboardServer(
         (host, port),
         store,
         node_tokens=node_tokens,
+        node_tokens_file=writable_token_file,
+        node_tokens_lock=node_tokens_lock,
         require_auth=True,
         require_tls_for_ingest=True,
     )
@@ -1310,6 +1773,8 @@ def main():
             (host, https_port),
             store,
             node_tokens=node_tokens,
+            node_tokens_file=writable_token_file,
+            node_tokens_lock=node_tokens_lock,
             require_auth=True,
             require_tls_for_ingest=True,
             tls_enabled=True,

@@ -33,11 +33,21 @@
     <section class="setup-callout" aria-label="Device Wi-Fi configuration">
       <div>
         <p class="eyebrow">DEVICE SETUP</p>
-        <p>To change Wi-Fi, connect your phone or tablet to the WaveWatcherHub setup
-          network, then open the ESP32 setup page.</p>
+        <p>Wi-Fi changes are made on the ESP32 setup page, not here. On the tablet,
+          first join the hub's setup Wi-Fi in Android Settings. If Android warns
+          that it has no internet, stay connected.</p>
+        <ol class="setup-steps">
+          <li>Join the setup network broadcast by the hub (its name may be customized).</li>
+          <li>Open the setup page below and save the home Wi-Fi name and password.</li>
+          <li>Reconnect the tablet to home Wi-Fi to return to this live dashboard.</li>
+        </ol>
+        <p id="wifi-setup-status" class="metric-note">
+          The setup page only works while the tablet is connected to the hub's setup Wi-Fi.
+        </p>
       </div>
-      <a class="setup-button" href="http://192.168.4.1/" target="_blank" rel="noopener">
-        Configure Wi-Fi
+      <a id="open-wifi-setup" class="setup-button" href="http://192.168.4.1/"
+        target="_blank" rel="noopener">
+        Open Wi-Fi setup page
       </a>
     </section>
 
@@ -59,7 +69,6 @@
           <select id="discovery-mode">
             <option value="observe">Show observed Wi-Fi transmitters</option>
             <option value="compatible">Show telemetry receivers</option>
-            <option value="approve">Flag unapproved receiver IDs in this browser</option>
           </select>
         </label>
       </article>
@@ -83,6 +92,66 @@
           Connect Bluetooth
         </button>
       </article>
+    </section>
+
+    <section class="enrollment-grid" aria-label="Opt-in node access">
+      <article class="panel control-panel">
+        <div>
+          <p class="eyebrow">OPT-IN ENROLLMENT</p>
+          <h2>Ask to become a node</h2>
+          <p class="control-description">
+            A device owner can request access here. The hub owner must approve it.
+            Approval creates a private credential; the node still needs compatible
+            software configured with that credential. A browser or ordinary Wi-Fi
+            device cannot be turned into a CSI sensor by permission alone.
+          </p>
+        </div>
+        <form id="node-request-form" class="node-request-form">
+          <label class="control-field" for="node-request-id">
+            Compatible node ID
+            <input id="node-request-id" name="node_id" maxlength="64"
+              pattern="[A-Za-z0-9._-]{1,64}" required
+              autocomplete="off" placeholder="for example, sensor-node-2">
+          </label>
+          <label class="control-field" for="node-request-name">
+            Device name (optional)
+            <input id="node-request-name" name="display_name" maxlength="64"
+              autocomplete="off" placeholder="for example, Workshop sensor">
+          </label>
+          <label class="consent-field">
+            <input id="node-request-consent" type="checkbox" required>
+            I own or administer this device and request node access.
+          </label>
+          <button class="connect-button" type="submit">Request node access</button>
+          <p id="node-request-status" class="metric-note" role="status">
+            Requests are pending until the hub owner approves them on the host computer.
+          </p>
+        </form>
+      </article>
+      <article class="panel control-panel" aria-label="Host-only node approvals">
+        <div>
+          <p class="eyebrow">HOST OWNER</p>
+          <h2>Review node requests</h2>
+          <p id="node-approval-note" class="control-description">
+            Approval is only available in the dashboard opened on the host computer.
+          </p>
+        </div>
+        <div id="node-requests-list" class="node-requests-list" aria-live="polite">
+          <p class="empty">Open the host dashboard to load requests.</p>
+        </div>
+      </article>
+    </section>
+
+    <section id="issued-node-token-panel" class="panel issued-token-panel" hidden>
+      <p class="eyebrow">NODE CREDENTIAL</p>
+      <h2>Provision the approved node</h2>
+      <p id="issued-node-token-note" class="control-description"></p>
+      <label class="control-field" for="issued-node-token">Private node token</label>
+      <div class="token-row">
+        <input id="issued-node-token" type="text" readonly autocomplete="off">
+        <button id="copy-node-token" class="approve-button" type="button">Copy token</button>
+      </div>
+      <p id="issued-node-token-status" class="metric-note" role="status"></p>
     </section>
 
     <section class="insight-grid" aria-label="Local adaptive signal analysis">

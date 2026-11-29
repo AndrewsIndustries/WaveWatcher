@@ -106,8 +106,17 @@ dashboard's local CA certificate. Configure its ignored local `hub_config.h`
 with the matching `HUB_NODE_TOKEN`, `HUB_INGEST_ROOT_CA_PEM`, and an HTTPS
 `HOST_CSI_INGEST_URL` ending in `/api/ingest/csi/batch`; then build and flash
 that receiver. The example configuration intentionally contains no token or
-private certificate. The dashboard's browser-only receiver approval control
-is a display preference, not the pairing mechanism.
+private certificate.
+
+The dashboard also offers an opt-in node-access request. A device owner can
+submit a compatible node ID and explicitly request access; the request is
+pending until the hub owner reviews it from the host computer at
+`https://127.0.0.1:3443/`. Granting a request generates and persists a unique
+token when the server has writable token-file storage. Deliver that token only
+to the device owner over a trusted channel, then configure it in the compatible
+node's private configuration. This approval flow does not install node
+software, make an ordinary phone or laptop a CSI receiver, or admit unsupported
+devices to telemetry.
 
 ### ESP-NOW sensor-node protocol
 
@@ -134,30 +143,32 @@ Wi-Fi devices compatible nodes or report their private traffic.
 
 ## Device Wi-Fi setup and telemetry
 
-Use the dashboard's **Configure Wi-Fi** link, or connect the tablet to the
-ESP32's setup Wi-Fi and open `http://192.168.4.1/`. Enter the
-2.4 GHz home network name and password. The network names are shown, but saved
-passwords are not; leave a password blank to keep it. To join an open Wi-Fi
-network, choose **Use no password**. To disable the uplink, clear the home
-network name. Saving restarts the ESP32. On first boot, its generated setup
-network password appears in the ESP32 serial monitor.
+To configure Wi-Fi from a tablet, first join the ESP32's setup Wi-Fi in Android
+Settings, then use the dashboard's **Open Wi-Fi setup page** link or browse to
+`http://192.168.4.1/`. The link opens the page but cannot switch the tablet's
+Wi-Fi network for you. Enter the 2.4 GHz home network name and password. The
+network names are shown, but saved passwords are not; leave a password blank
+to keep it. To join an open Wi-Fi network, choose **Use no password**. To
+disable the uplink, clear the home network name. Saving restarts the ESP32. On
+first boot, its generated setup network password appears in the ESP32 serial
+monitor.
 
 The dashboard displays RSSI, variance, CSI subcarrier amplitudes, receiver
-status and reported capture counters, recent frames, a 2D waterfall of the last 120 CSI frames, and a
-perspective 3D surface for the most recently active receiver. It also learns a
-short robust local baseline for each observed transmitter and flags unusually
-high CSI variation after eight baseline samples. The dashboard reports sample
-coverage during warm-up; this bounded statistical check runs on the dashboard
-host, uses no cloud AI, does not identify the cause of a change, and never
-modifies device settings or firmware. The waterfall uses time top-to-bottom
-and subcarrier index left-to-right; the 3D surface uses amplitude as height and
-color. These views visualize received measurements, not physical device
-locations. Telemetry is stored in a local SQLite database. Set
-`WAVEWATCHER_RETENTION_DAYS` to change the default 30-day retention or
-`WAVEWATCHER_DB_PATH` to choose another local database file. The ESP32 must be
-on the home network to send telemetry; setup-AP-only mode is for configuration.
-If the host's IP or certificate changes, update the receiver configuration and
-re-provision its trusted CA before rebuilding/flashing.
+status and reported capture counters, recent frames, a 2D waterfall of the
+last 120 CSI frames, and a perspective 3D surface for the most recently active
+receiver. It also learns a short robust local baseline for each observed
+transmitter and flags unusually high CSI variation after eight baseline
+samples. The dashboard reports sample coverage during warm-up; this bounded
+statistical check runs on the dashboard host, uses no cloud AI, does not
+identify the cause of a change, and never modifies device settings or firmware.
+The waterfall uses time top-to-bottom and subcarrier index left-to-right; the
+3D surface uses amplitude as height and color. These views visualize received
+measurements, not physical device locations. Telemetry is stored in a local
+SQLite database. Set `WAVEWATCHER_RETENTION_DAYS` to change the default 30-day
+retention or `WAVEWATCHER_DB_PATH` to choose another local database file. The
+ESP32 must be on the home network to send telemetry; setup-AP-only mode is for
+configuration. If the host's IP or certificate changes, update the receiver
+configuration and re-provision its trusted CA before rebuilding/flashing.
 
 ### Discovery and Bluetooth limits
 
@@ -179,12 +190,12 @@ represents every device on the upstream home Wi-Fi network.
 Ordinary Wi-Fi devices are observations, not active sensor nodes. A device can
 become a telemetry receiver only by running compatible, opt-in node software
 or firmware that sends the dashboard's authenticated CSI batch format. Nodes
-without a matching token are rejected. The receiver approval selector only
-flags IDs in that browser; it is not pairing or server-side access control.
-The hub validates the ESP-NOW packet structure and forwards bounded batches;
-the HTTPS host verifies each sensor node's HMAC and sequence number before
-showing its readings. Compatible nodes must implement the documented
-ESP-NOW sensor-node protocol and be paired separately.
+without a matching token are rejected. The host-only request approval flow
+creates a credential; it does not provision firmware or turn unsupported
+devices into nodes. The hub validates the ESP-NOW packet structure and forwards
+bounded batches; the HTTPS host verifies each sensor node's HMAC and sequence
+number before showing its readings. Compatible nodes must implement the
+documented ESP-NOW sensor-node protocol and be paired separately.
 
 Bluetooth exposes a status and role-control GATT service and can passively
 count up to 32 distinct BLE advertiser addresses on the hub. Advertised names

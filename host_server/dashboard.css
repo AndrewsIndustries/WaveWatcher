@@ -57,7 +57,7 @@ h2 { font-size: 1.12rem; letter-spacing: -.02em; }
 
 .setup-callout {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 1.5rem;
   margin-bottom: .9rem;
@@ -67,6 +67,7 @@ h2 { font-size: 1.12rem; letter-spacing: -.02em; }
   background: rgba(29, 55, 80, .42);
 }
 .setup-callout p:not(.eyebrow) { color: #d6e5f4; font-size: .85rem; line-height: 1.5; }
+.setup-steps { margin: .55rem 0; padding-left: 1.25rem; color: #d6e5f4; font-size: .82rem; line-height: 1.55; }
 .setup-button {
   flex: 0 0 auto;
   padding: .65rem .9rem;
@@ -92,10 +93,26 @@ h2 { font-size: 1.12rem; letter-spacing: -.02em; }
 .connect-button:hover { background: #9bd4ff; }
 .connect-button:disabled { cursor: not-allowed; opacity: .6; }
 .hub-controls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .9rem; margin-bottom: .9rem; }
+.enrollment-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .9rem; margin-bottom: .9rem; }
 .control-panel { display: grid; align-content: start; gap: .9rem; }
 .control-description { margin-top: .5rem; color: var(--muted); font-size: .82rem; line-height: 1.5; }
 .control-field { display: grid; gap: .4rem; color: var(--muted); font-size: .78rem; }
-.control-field select { width: 100%; padding: .65rem; border: 1px solid var(--border); border-radius: .45rem; background: var(--surface-raised); color: #eef4f7; font: inherit; }
+.control-field select, .control-field input, .token-row input { width: 100%; min-width: 0; padding: .65rem; border: 1px solid var(--border); border-radius: .45rem; background: var(--surface-raised); color: #eef4f7; font: inherit; }
+.node-request-form { display: grid; gap: .8rem; }
+.consent-field { display: flex; align-items: flex-start; gap: .5rem; color: #d6e5f4; font-size: .8rem; line-height: 1.45; }
+.consent-field input { margin-top: .15rem; }
+.node-requests-list { display: grid; gap: .55rem; }
+.node-request-item { display: grid; gap: .45rem; padding: .7rem; border: 1px solid var(--border); border-radius: .55rem; background: var(--surface-raised); }
+.node-request-item p { color: var(--muted); font-size: .78rem; overflow-wrap: anywhere; }
+.node-request-actions, .token-row { display: flex; align-items: center; gap: .5rem; }
+.node-request-actions button { padding: .35rem .55rem; border: 1px solid var(--border); border-radius: .35rem; background: transparent; color: #eef4f7; font: inherit; font-size: .75rem; cursor: pointer; }
+.node-request-actions .grant-node { border-color: var(--accent); color: var(--accent); }
+.node-request-actions .deny-node { border-color: #9c5c5c; color: #ff9898; }
+.issued-token-panel { margin-bottom: .9rem; }
+.issued-token-panel h2 { margin-bottom: .45rem; }
+.issued-token-panel .control-field { margin-top: .8rem; }
+.token-row { margin-top: .4rem; }
+.token-row .approve-button { flex: 0 0 auto; margin: 0; padding: .6rem .8rem; }
 .approve-button { margin-left: .3rem; padding: .3rem .5rem; border: 1px solid var(--accent); border-radius: .35rem; background: transparent; color: var(--accent); font: inherit; font-size: .72rem; cursor: pointer; }
 .install-button {
   padding: .55rem .8rem;
@@ -181,7 +198,7 @@ footer { gap: 1rem; margin-top: 1rem; font-size: .75rem; }
 
 @media (max-width: 900px) {
   .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .chart-grid, .lower-grid, .hub-controls { grid-template-columns: 1fr; }
+  .chart-grid, .lower-grid, .hub-controls, .enrollment-grid { grid-template-columns: 1fr; }
 }
 
 @media (max-width: 520px) {
@@ -189,7 +206,8 @@ footer { gap: 1rem; margin-top: 1rem; font-size: .75rem; }
   .topbar { align-items: flex-start; flex-direction: column; }
   .connection { justify-content: flex-start; }
   .connection .muted { text-align: left; }
-  .setup-callout { align-items: flex-start; flex-direction: column; gap: .8rem; }
+  .setup-callout { flex-direction: column; gap: .8rem; }
+  .token-row { align-items: stretch; flex-direction: column; }
   .metric-card { min-height: 112px; padding: .85rem; }
   .metric-card strong { font-size: 1.55rem; }
   .panel { padding: .85rem; }

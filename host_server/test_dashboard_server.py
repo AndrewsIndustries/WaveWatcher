@@ -503,6 +503,178 @@ class DashboardServerTests(unittest.TestCase):
         self.assertEqual(context.exception.code, 400)
         context.exception.close()
 
+    def test_node_access_request_requires_https_and_explicit_consent(self):
+        endpoint = f"{self.base_url}/api/node-requests"
+
+        def submit(payload, origin=None):
+            headers = {"Content-Type": "application/json"}
+            headers["Origin"] = origin or (
+                f"https://127.0.0.1:{self.server.server_port}"
+            )
+            return urllib.request.urlopen(
+                urllib.request.Request(
+                    endpoint,
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                ),
+                timeout=2,
+            )
+
+        with self.assertRaises(urllib.error.HTTPError) as context:
+            submit(
+                {
+                    "node_id": "sensor-node-2",
+                    "display_name": "Workshop sensor",
+                    "consent": True,
+                }
+            )
+        self.assertEqual(context.exception.code, 403)
+        context.exception.close()
+
+        self.server.tls_enabled = True
+        with self.assertRaises(urllib.error.HTTPError) as context:
+            submit({"node_id": "sensor-node-2", "consent": False})
+        self.assertEqual(context.exception.code, 400)
+        context.exception.close()
+
+        with self.assertRaises(urllib.error.HTTPError) as context:
+            submit(
+                {"node_id": "sensor-node-4", "consent": True},
+                "https://attacker.example",
+            )
+        self.assertEqual(context.exception.code, 403)
+        context.exception.close()
+
+        with submit(
+            {
+                "node_id": "sensor-node-2",
+                "display_name": "Workshop sensor",
+                "consent": True,
+            }
+        ) as response:
+            result = json.load(response)
+            self.assertEqual(response.status, 202)
+        self.assertEqual(result["status"], "pending")
+        self.assertEqual(result["node_id"], "sensor-node-2")
+        with submit(
+            {
+                "node_id": "sensor-node-2",
+                "display_name": "Renamed sensor",
+                "consent": True,
+            }
+        ) as response:
+            duplicate = json.load(response)
+        self.assertEqual(duplicate["request_id"], result["request_id"])
+
+    def test_node_approval_is_host_only_and_persists_credential(self):
+        with self.assertRaises(urllib.error.HTTPError) as context:
+            urllib.request.urlopen(
+                f"{self.base_url}/api/node-requests",
+                timeout=2,
+            )
+        self.assertEqual(context.exception.code, 403)
+        context.exception.close()
+
+        with tempfile.TemporaryDirectory() as directory:
+            token_path = Path(directory) / "node_tokens.json"
+            database_path = Path(directory) / "telemetry.sqlite3"
+            server = DashboardServer(
+                ("127.0.0.1", 0),
+                frame_store=FrameStore(database_path),
+                node_tokens_file=token_path,
+                tls_enabled=True,
+            )
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            endpoint = f"http://127.0.0.1:{server.server_port}/api/node-requests"
+
+            def post(url, payload):
+                return urllib.request.urlopen(
+                    urllib.request.Request(
+                        url,
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={
+                            "Content-Type": "application/json",
+                            "Origin": f"https://127.0.0.1:{server.server_port}",
+                        },
+                        method="POST",
+                    ),
+                    timeout=2,
+                )
+
+            try:
+                with post(
+                    endpoint,
+                    {"node_id": "sensor-node-3", "consent": True},
+                ) as response:
+                    request = json.load(response)
+                cross_origin_approval = urllib.request.Request(
+                    f"{endpoint}/{request['request_id']}/approve",
+                    data=b"{}",
+                    headers={
+                        "Content-Type": "application/json",
+                        "Origin": "https://attacker.example",
+                    },
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as context:
+                    urllib.request.urlopen(cross_origin_approval, timeout=2)
+                self.assertEqual(context.exception.code, 403)
+                context.exception.close()
+
+                with post(
+                    f"{endpoint}/{request['request_id']}/approve",
+                    {},
+                ) as response:
+                    approval = json.load(response)
+                self.assertEqual(approval["status"], "approved")
+                self.assertRegex(approval["token"], r"^[0-9a-f]{64}$")
+                self.assertEqual(
+                    json.loads(token_path.read_text(encoding="utf-8")),
+                    {"sensor-node-3": approval["token"]},
+                )
+
+                with self.assertRaises(urllib.error.HTTPError) as context:
+                    post(
+                        endpoint,
+                        {"node_id": "sensor-node-3", "consent": True},
+                    )
+                self.assertEqual(context.exception.code, 409)
+                context.exception.close()
+
+                with post(
+                    endpoint,
+                    {"node_id": "sensor-node-4", "consent": True},
+                ) as response:
+                    denied_request = json.load(response)
+                with post(
+                    f"{endpoint}/{denied_request['request_id']}/deny",
+                    {},
+                ) as response:
+                    self.assertEqual(json.load(response)["status"], "denied")
+
+                with urllib.request.urlopen(
+                    f"{endpoint}/{request['request_id']}/token",
+                    timeout=2,
+                ) as response:
+                    retrieved = json.load(response)
+                self.assertEqual(retrieved["token"], approval["token"])
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
+                server.frame_store.close()
+
+            restored_store = FrameStore(database_path)
+            request_statuses = {
+                item["node_id"]: item["status"]
+                for item in restored_store.node_access_requests()
+            }
+            self.assertEqual(request_statuses["sensor-node-3"], "approved")
+            self.assertEqual(request_statuses["sensor-node-4"], "denied")
+            restored_store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

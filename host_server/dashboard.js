@@ -7,6 +7,17 @@ const discoveryMode = document.querySelector("#discovery-mode");
 const bluetoothMode = document.querySelector("#bluetooth-mode");
 const bluetoothStatus = document.querySelector("#bluetooth-status");
 const bluetoothButton = document.querySelector("#connect-bluetooth");
+const wifiSetupLink = document.querySelector("#open-wifi-setup");
+const wifiSetupStatus = document.querySelector("#wifi-setup-status");
+const nodeRequestForm = document.querySelector("#node-request-form");
+const nodeRequestStatus = document.querySelector("#node-request-status");
+const nodeRequestsList = document.querySelector("#node-requests-list");
+const nodeApprovalNote = document.querySelector("#node-approval-note");
+const issuedNodeTokenPanel = document.querySelector("#issued-node-token-panel");
+const issuedNodeToken = document.querySelector("#issued-node-token");
+const issuedNodeTokenNote = document.querySelector("#issued-node-token-note");
+const issuedNodeTokenStatus = document.querySelector("#issued-node-token-status");
+const copyNodeTokenButton = document.querySelector("#copy-node-token");
 let lastState = null;
 let pendingInstallPrompt = null;
 let bluetoothModeCharacteristic = null;
@@ -151,9 +162,19 @@ function drawWaterfall(frames) {
     }
 
     const bins = frames.reduce(
-      (maximum, frame) => Math.max(maximum, frame.subcarriers.length),
-      Infinity,
+      (maximum, frame) =>
+        Math.max(
+          maximum,
+          Array.isArray(frame.subcarriers) ? frame.subcarriers.length : 0,
+        ),
+      0,
     );
+    if (!bins) {
+      ctx.fillStyle = "#9aabb4";
+      ctx.font = "12px Segoe UI, sans-serif";
+      ctx.fillText("No CSI subcarriers in received frames", left + 8, top + plotHeight / 2);
+      return;
+    }
     let maxValue = 1;
     frames.forEach((frame) => {
       frame.subcarriers.forEach((value) => {
@@ -328,61 +349,140 @@ function addCell(row, value, className = "") {
   row.append(cell);
 }
 
-function approvedNodeIds() {
-  try {
-    const stored = JSON.parse(localStorage.getItem("wavewatcherhub-approved-nodes") || "[]");
-    return new Set(Array.isArray(stored) ? stored.filter((id) => typeof id === "string") : []);
-  } catch (error) {
-    errorLabel.textContent = `Saved node approvals could not be read: ${error.message}`;
-    return new Set();
-  }
-}
-
 function renderNodes(nodes) {
   const body = document.querySelector("#nodes-body");
   body.replaceChildren();
-  const approvals = approvedNodeIds();
-  const visibleNodes = nodes;
-  if (!visibleNodes.length) {
+  if (!nodes.length) {
     const row = body.insertRow();
-    addCell(
-      row,
-      discoveryMode.value === "approve"
-        ? "New nodes will appear here for approval"
-        : "Waiting for telemetry from a receiver",
-      "empty",
-    );
+    addCell(row, "Waiting for telemetry from a receiver", "empty");
     row.firstChild.colSpan = 4;
     return;
   }
-  visibleNodes.forEach((node) => {
+  nodes.forEach((node) => {
     const row = body.insertRow();
     addCell(row, node.rx_node_id);
-    const needsApproval =
-      discoveryMode.value === "approve" && !approvals.has(node.rx_node_id);
     const statusCell = row.insertCell();
-    statusCell.className = `node-status${node.online && !needsApproval ? " online" : ""}`;
-    statusCell.textContent = needsApproval
-      ? "Approval required"
-      : node.online ? "Online" : "Waiting";
+    statusCell.className = `node-status${node.online ? " online" : ""}`;
+    statusCell.textContent = node.online ? "Online" : "Waiting";
     addCell(row, `${node.rssi} dBm`);
     addCell(row, String(node.frames_buffered));
-    if (needsApproval) {
-      const approveButton = document.createElement("button");
-      approveButton.className = "approve-button";
-      approveButton.type = "button";
-      approveButton.textContent = "Approve";
-      approveButton.addEventListener("click", () => {
-        approvals.add(node.rx_node_id);
-        localStorage.setItem(
-          "wavewatcherhub-approved-nodes",
-          JSON.stringify([...approvals]),
-        );
-        renderNodes(nodes);
-      });
-      statusCell.append(" ", approveButton);
-    }
   });
+}
+
+function isHostDashboard() {
+  return window.location.hostname === "127.0.0.1" ||
+    window.location.hostname === "localhost";
+}
+
+async function nodeRequestApi(url, options) {
+  const response = await fetch(url, {
+    cache: "no-store",
+    ...options,
+  });
+  let result;
+  try {
+    result = await response.json();
+  } catch (error) {
+    throw new Error(`Invalid response from the dashboard: ${error.message}`);
+  }
+  if (!response.ok) {
+    throw new Error(result.error || `HTTP ${response.status}`);
+  }
+  return result;
+}
+
+function showNodeToken(requestId, nodeId, token) {
+  issuedNodeToken.value = token;
+  issuedNodeTokenNote.textContent =
+    `Credential for ${nodeId}. Install it only in this compatible node's private configuration.`;
+  issuedNodeTokenStatus.textContent =
+    "This credential is stored on the host. Copy it to the node owner over a trusted channel.";
+  issuedNodeTokenPanel.dataset.requestId = requestId;
+  issuedNodeTokenPanel.hidden = false;
+  issuedNodeTokenPanel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+async function loadNodeToken(requestId, nodeId) {
+  try {
+    const result = await nodeRequestApi(
+      `/api/node-requests/${encodeURIComponent(requestId)}/token`,
+    );
+    showNodeToken(requestId, nodeId, result.token);
+  } catch (error) {
+    nodeApprovalNote.textContent = `Could not load the approved credential: ${error.message}`;
+  }
+}
+
+async function reviewNodeRequest(request, action) {
+  try {
+    const result = await nodeRequestApi(
+      `/api/node-requests/${encodeURIComponent(request.request_id)}/${action}`,
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" },
+    );
+    if (action === "approve") {
+      showNodeToken(request.request_id, request.node_id, result.token);
+    }
+    await refreshNodeRequests();
+  } catch (error) {
+    nodeApprovalNote.textContent = `Could not ${action} request: ${error.message}`;
+  }
+}
+
+function renderNodeRequests(requests) {
+  nodeRequestsList.replaceChildren();
+  if (!requests.length) {
+    const empty = document.createElement("p");
+    empty.className = "empty";
+    empty.textContent = "No node access requests.";
+    nodeRequestsList.append(empty);
+    return;
+  }
+  requests.forEach((request) => {
+    const item = document.createElement("article");
+    item.className = "node-request-item";
+    const heading = document.createElement("strong");
+    heading.textContent = request.display_name || request.node_id;
+    const details = document.createElement("p");
+    details.textContent =
+      `ID: ${request.node_id} · ${request.status} · ${formatTime(request.created_at)}`;
+    item.append(heading, details);
+
+    const actions = document.createElement("div");
+    actions.className = "node-request-actions";
+    if (request.status === "pending") {
+      const approve = document.createElement("button");
+      approve.className = "grant-node";
+      approve.type = "button";
+      approve.textContent = "Grant";
+      approve.addEventListener("click", () => reviewNodeRequest(request, "approve"));
+      const deny = document.createElement("button");
+      deny.className = "deny-node";
+      deny.type = "button";
+      deny.textContent = "Deny";
+      deny.addEventListener("click", () => reviewNodeRequest(request, "deny"));
+      actions.append(approve, deny);
+    } else if (request.status === "approved") {
+      const showToken = document.createElement("button");
+      showToken.type = "button";
+      showToken.textContent = "Show token";
+      showToken.addEventListener("click", () =>
+        loadNodeToken(request.request_id, request.node_id));
+      actions.append(showToken);
+    }
+    if (actions.childElementCount) item.append(actions);
+    nodeRequestsList.append(item);
+  });
+}
+
+async function refreshNodeRequests() {
+  try {
+    const result = await nodeRequestApi("/api/node-requests");
+    nodeApprovalNote.textContent =
+      "Grant only devices whose owner requested access. Approval is limited to this host computer.";
+    renderNodeRequests(result.requests);
+  } catch (error) {
+    nodeApprovalNote.textContent = `Could not load node requests: ${error.message}`;
+  }
 }
 
 function renderSources(sources) {
@@ -606,7 +706,9 @@ installButton.addEventListener("click", async () => {
   installButton.hidden = true;
 });
 
-discoveryMode.value = localStorage.getItem("wavewatcherhub-discovery-mode") || "observe";
+const savedDiscoveryMode = localStorage.getItem("wavewatcherhub-discovery-mode");
+discoveryMode.value =
+  savedDiscoveryMode === "compatible" ? "compatible" : "observe";
 discoveryMode.addEventListener("change", () => {
   localStorage.setItem("wavewatcherhub-discovery-mode", discoveryMode.value);
   if (lastState) {
@@ -614,6 +716,62 @@ discoveryMode.addEventListener("change", () => {
     renderSources(lastState.observed_sources || []);
   }
 });
+
+wifiSetupLink.addEventListener("click", () => {
+  wifiSetupStatus.textContent =
+    "If the setup page does not load, first connect the tablet to the hub's setup Wi-Fi in Android Settings, then retry.";
+});
+
+nodeRequestForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const submitButton = nodeRequestForm.querySelector('button[type="submit"]');
+  const request = {
+    node_id: document.querySelector("#node-request-id").value.trim(),
+    display_name: document.querySelector("#node-request-name").value.trim(),
+    consent: document.querySelector("#node-request-consent").checked,
+  };
+  submitButton.disabled = true;
+  nodeRequestStatus.textContent = "Submitting the opt-in request...";
+  try {
+    const result = await nodeRequestApi("/api/node-requests", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(request),
+    });
+    nodeRequestStatus.textContent =
+      `Request for ${result.node_id} is pending. The hub owner must review it on the host computer.`;
+    nodeRequestForm.reset();
+    if (isHostDashboard()) await refreshNodeRequests();
+  } catch (error) {
+    nodeRequestStatus.textContent = `Request failed: ${error.message}`;
+  } finally {
+    submitButton.disabled = false;
+  }
+});
+
+copyNodeTokenButton.addEventListener("click", async () => {
+  try {
+    if (!navigator.clipboard) throw new Error("Clipboard access is unavailable");
+    await navigator.clipboard.writeText(issuedNodeToken.value);
+    issuedNodeTokenStatus.textContent = "Node credential copied.";
+  } catch (error) {
+    issuedNodeTokenStatus.textContent =
+      `Copy failed: ${error.message}. Select the token field and copy it manually.`;
+  }
+});
+
+if (isHostDashboard()) {
+  refreshNodeRequests();
+  window.setInterval(refreshNodeRequests, 5000);
+} else {
+  nodeApprovalNote.textContent =
+    "Requests can be submitted from this device. Review and approval are available only on the host computer.";
+  const ownerNotice = document.createElement("p");
+  ownerNotice.className = "empty";
+  ownerNotice.textContent =
+    "Open https://127.0.0.1:3443/ on the host computer to review requests.";
+  nodeRequestsList.replaceChildren(ownerNotice);
+}
 
 bluetoothMode.addEventListener("change", async () => {
   if (!bluetoothModeCharacteristic) return;
