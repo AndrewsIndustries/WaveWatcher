@@ -1,0 +1,133 @@
+:root {
+  color-scheme: dark;
+  font-family: Inter, "Segoe UI", sans-serif;
+  background: #101820;
+  color: #eef4f7;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  --surface: #17242d;
+  --surface-raised: #1d2c36;
+  --border: #2a3c47;
+  --muted: #9aabb4;
+  --accent: #7ee0c3;
+  --blue: #79b8ff;
+  --orange: #ffba78;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  min-width: 320px;
+  background:
+    radial-gradient(ellipse at 82% -10%, rgba(52, 124, 112, .23), transparent 34rem),
+    #101820;
+}
+
+.shell {
+  width: min(1440px, 100%);
+  margin: 0 auto;
+  padding: 2rem clamp(1rem, 3vw, 2.5rem) 1.25rem;
+}
+
+.topbar, .panel-heading, footer, .connection, .legend {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.topbar { gap: 1.5rem; margin-bottom: 1.75rem; }
+
+h1, h2, p { margin: 0; }
+h1 { font-size: clamp(2rem, 4vw, 3rem); letter-spacing: -.05em; }
+h2 { font-size: 1.12rem; letter-spacing: -.02em; }
+
+.eyebrow {
+  margin-bottom: .45rem;
+  color: var(--accent);
+  font-size: .68rem;
+  font-weight: 750;
+  letter-spacing: .14em;
+}
+
+.subtitle, .muted, .metric-note, footer { color: var(--muted); }
+.subtitle { margin-top: .25rem; }
+.connection { gap: .6rem; flex-wrap: wrap; justify-content: flex-end; }
+.connection .muted { flex-basis: 100%; text-align: right; font-size: .8rem; }
+
+.status-dot {
+  width: .65rem;
+  height: .65rem;
+  border-radius: 50%;
+  background: #677781;
+  box-shadow: 0 0 0 4px rgba(103, 119, 129, .12);
+}
+.status-dot.live { background: var(--accent); box-shadow: 0 0 0 4px rgba(126, 224, 195, .13); }
+.status-dot.error { background: #ff7777; box-shadow: 0 0 0 4px rgba(255, 119, 119, .13); }
+
+.metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: .9rem;
+  margin-bottom: .9rem;
+}
+
+.metric-card, .panel {
+  border: 1px solid var(--border);
+  border-radius: .8rem;
+  background: rgba(23, 36, 45, .94);
+}
+
+.metric-card { min-height: 125px; padding: 1rem 1.1rem; }
+.metric-label, .metric-note { display: block; }
+.metric-label { color: var(--muted); font-size: .82rem; }
+.metric-card strong { display: block; margin: .55rem 0 .25rem; font-size: 1.8rem; font-variant-numeric: tabular-nums; }
+.metric-card strong small { color: var(--muted); font-size: .85rem; font-weight: 500; }
+.metric-note { font-size: .72rem; }
+
+.chart-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(320px, 1fr);
+  gap: .9rem;
+  margin-bottom: .9rem;
+}
+
+.lower-grid { display: grid; grid-template-columns: minmax(260px, .75fr) minmax(0, 1.75fr); gap: .9rem; }
+.panel { min-width: 0; padding: 1.1rem; }
+.panel-heading { gap: 1rem; margin-bottom: .8rem; }
+.panel-heading .eyebrow { margin-bottom: .2rem; }
+canvas { display: block; width: 100%; height: 245px; }
+#spectrum-chart { height: 245px; }
+
+.legend { justify-content: flex-end; gap: .9rem; color: var(--muted); font-size: .75rem; }
+.legend span { white-space: nowrap; }
+.legend i { display: inline-block; width: .55rem; height: .55rem; margin-right: .25rem; border-radius: 50%; }
+.legend-rssi { background: var(--blue); }
+.legend-variance { background: var(--orange); }
+
+.table-wrap { width: 100%; overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; text-align: left; font-size: .78rem; }
+th { padding: .6rem .5rem; color: var(--muted); font-size: .67rem; font-weight: 650; letter-spacing: .06em; text-transform: uppercase; }
+td { padding: .65rem .5rem; border-top: 1px solid rgba(42, 60, 71, .7); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.node-status { color: var(--muted); }
+.node-status.online { color: var(--accent); }
+.empty { color: var(--muted); text-align: center; }
+
+footer { gap: 1rem; margin-top: 1rem; font-size: .75rem; }
+#api-error { color: #ff9898; text-align: right; }
+
+@media (max-width: 900px) {
+  .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .chart-grid, .lower-grid { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 520px) {
+  .shell { padding-top: 1.25rem; }
+  .topbar { align-items: flex-start; flex-direction: column; }
+  .connection { justify-content: flex-start; }
+  .connection .muted { text-align: left; }
+  .metric-card { min-height: 112px; padding: .85rem; }
+  .metric-card strong { font-size: 1.55rem; }
+  .panel { padding: .85rem; }
+  .legend { gap: .5rem; font-size: .68rem; }
+}

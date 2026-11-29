@@ -1,4 +1,11 @@
 services:
+  wavewatcher-dashboard:
+    build: .
+    container_name: wavewatcher-dashboard
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+
   mediamtx:
     image: bluenviron/mediamtx:latest
     container_name: local-nvr-mediamtx

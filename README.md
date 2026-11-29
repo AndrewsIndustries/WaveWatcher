@@ -35,6 +35,40 @@ idf.py -C firmware\esp32_s3_n16r8 flash monitor
 
 ## Host-side services
 
-`host_server` contains Windows-oriented scripts and Docker Compose configuration.
-`linux_host` contains Linux service and udev examples. Review the paths and
-network settings in those files for your machine before running them.
+Both Compose configurations now include the host dashboard and CSI ingestion API.
+Start it from the repository root with the compose file for your host:
+
+```powershell
+docker compose -f host_server\docker-compose.yml up -d --build wavewatcher-dashboard
+```
+
+```sh
+docker compose -f linux_host/docker-compose.yml up -d --build wavewatcher-dashboard
+```
+
+You can also run the dependency-free Python server directly:
+
+```powershell
+python host_server\dashboard_server.py
+```
+
+```sh
+python3 host_server/dashboard_server.py
+```
+
+Open `http://<host-lan-ip>:3000/` to view live RSSI, variance, CSI subcarrier
+amplitudes, and recent receiver frames. The firmware posts to
+`HOST_CSI_INGEST_URL` in the local `hub_config.h`; set it to
+`http://<host-lan-ip>:3000/api/ingest/csi`, rebuild, and flash if the configured
+host address is different. The ESP32 must be connected to the same LAN as the
+host (setup-AP-only mode cannot reach it).
+
+The dashboard displays measurements, not 3D positions: the current firmware
+payload does not include transmitter/receiver coordinates or room calibration.
+It is a read-only telemetry view; use the ESP32 setup portal to change its
+network settings. Recent frames are held in memory and reset when the dashboard
+server restarts. The ingest endpoint has no authentication, so allow port 3000
+only on a trusted LAN and do not forward it to the internet.
+
+`host_server` also contains Windows-oriented scripts. `linux_host` contains
+Linux service and udev examples. Review their machine-specific paths before use.

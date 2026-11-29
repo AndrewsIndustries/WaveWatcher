@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101820">
+  <title>WaveWatcher | Live CSI</title>
+  <link rel="stylesheet" href="/dashboard.css">
+  <script src="/dashboard.js" defer></script>
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <div>
+        <p class="eyebrow">ESP32-S3 EDGE HUB</p>
+        <h1>WaveWatcher</h1>
+        <p class="subtitle">Live Wi-Fi CSI telemetry</p>
+      </div>
+      <div class="connection">
+        <span id="status-dot" class="status-dot"></span>
+        <span id="connection-status">Connecting</span>
+        <span id="last-seen" class="muted">Waiting for telemetry</span>
+      </div>
+    </header>
+
+    <section class="metrics" aria-label="Live telemetry summary">
+      <article class="metric-card">
+        <span class="metric-label">Frames received</span>
+        <strong id="frames-total">0</strong>
+        <span class="metric-note">Since dashboard started</span>
+      </article>
+      <article class="metric-card">
+        <span class="metric-label">Receive rate</span>
+        <strong><span id="frame-rate">0</span><small> / sec</small></strong>
+        <span class="metric-note">Recent five-second window</span>
+      </article>
+      <article class="metric-card">
+        <span class="metric-label">Signal strength</span>
+        <strong><span id="rssi">--</span><small> dBm</small></strong>
+        <span class="metric-note">Latest CSI frame</span>
+      </article>
+      <article class="metric-card">
+        <span class="metric-label">Signal variation</span>
+        <strong id="variance">--</strong>
+        <span class="metric-note">Latest variance score</span>
+      </article>
+    </section>
+
+    <section class="chart-grid">
+      <article class="panel">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">RECENT ACTIVITY</p>
+            <h2>Signal trend</h2>
+          </div>
+          <div class="legend">
+            <span><i class="legend-rssi"></i> RSSI</span>
+            <span><i class="legend-variance"></i> Variance</span>
+          </div>
+        </div>
+        <canvas id="trend-chart" aria-label="Recent RSSI and variance trend"></canvas>
+      </article>
+      <article class="panel">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">LATEST FRAME</p>
+            <h2>CSI subcarriers</h2>
+          </div>
+          <span id="subcarrier-count" class="muted">No sample</span>
+        </div>
+        <canvas id="spectrum-chart" aria-label="Amplitude by CSI subcarrier"></canvas>
+      </article>
+    </section>
+
+    <section class="lower-grid">
+      <article class="panel">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">RECEIVERS</p>
+            <h2>Nodes</h2>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Node</th><th>Status</th><th>RSSI</th><th>Frames buffered</th></tr>
+            </thead>
+            <tbody id="nodes-body">
+              <tr><td colspan="4" class="empty">Waiting for a receiver</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+      <article class="panel packet-panel">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">LATEST SAMPLES</p>
+            <h2>Recent frames</h2>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Time</th><th>Receiver</th><th>Transmitter</th><th>RSSI</th><th>Variance</th></tr>
+            </thead>
+            <tbody id="frames-body">
+              <tr><td colspan="5" class="empty">Waiting for CSI frames</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+    </section>
+    <footer>
+      <span>Refreshes automatically</span>
+      <span id="api-error" role="status"></span>
+    </footer>
+  </main>
+</body>
+</html>
