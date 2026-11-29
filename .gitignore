@@ -1,0 +1,19 @@
+# Generated ESP-IDF and CMake output
+**/build/
+sdkconfig
+sdkconfig.old
+
+# Local device configuration and editor settings
+**/hub_config.h
+**/.vscode/
+.env
+.env.*
+!.env.example
+
+# Firmware and local runtime data
+*.bin
+*.elf
+*.map
+*.jsonl
+__pycache__/
+*.py[cod]

@@ -1,0 +1,3 @@
+# Auto-mount Samsung Portable T7 SSD for Headless Home Server & Local NVR
+ACTION=="add", SUBSYSTEM=="block", ENV{ID_VENDOR_ID}=="04e8", ENV{ID_FS_USAGE}=="filesystem", \
+  RUN+="/usr/local/bin/setup_t7_nvr.sh /dev/%k"

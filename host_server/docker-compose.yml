@@ -1,0 +1,18 @@
+services:
+  mediamtx:
+    image: bluenviron/mediamtx:latest
+    container_name: local-nvr-mediamtx
+    restart: unless-stopped
+    ports:
+      - "8554:8554"
+      - "8889:8889"
+    volumes:
+      - C:\Users\andre\Videos\CSI RADAR/clips:/recordings
+
+  mosquitto:
+    image: eclipse-mosquitto:2
+    container_name: edge-node-mqtt
+    restart: unless-stopped
+    ports:
+      - "1883:1883"
+      - "9001:9001"
