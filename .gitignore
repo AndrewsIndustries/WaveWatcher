@@ -17,3 +17,10 @@ sdkconfig.old
 *.jsonl
 __pycache__/
 *.py[cod]
+
+# Local TLS certificates, server keys, and logs
+*.cer
+*.pem
+*.key
+*.crt
+*.log

@@ -2,7 +2,9 @@ const statusDot = document.querySelector("#status-dot");
 const connectionStatus = document.querySelector("#connection-status");
 const lastSeen = document.querySelector("#last-seen");
 const errorLabel = document.querySelector("#api-error");
+const installButton = document.querySelector("#install-app");
 let lastState = null;
+let pendingInstallPrompt = null;
 
 function setText(selector, value) {
   document.querySelector(selector).textContent = value;
@@ -199,6 +201,35 @@ window.addEventListener("resize", () => {
     drawSpectrum(lastState.latest ? lastState.latest.subcarriers : []);
   }
 });
+
+window.addEventListener("beforeinstallprompt", (event) => {
+  event.preventDefault();
+  pendingInstallPrompt = event;
+  installButton.hidden = false;
+});
+
+window.addEventListener("appinstalled", () => {
+  pendingInstallPrompt = null;
+  installButton.hidden = true;
+});
+
+installButton.addEventListener("click", async () => {
+  if (!pendingInstallPrompt) {
+    errorLabel.textContent =
+      "Use your browser’s Share or menu button, then choose Add to Home Screen.";
+    return;
+  }
+  pendingInstallPrompt.prompt();
+  await pendingInstallPrompt.userChoice;
+  pendingInstallPrompt = null;
+  installButton.hidden = true;
+});
+
+if ("serviceWorker" in navigator && window.isSecureContext) {
+  navigator.serviceWorker.register("/service-worker.js").catch((error) => {
+    errorLabel.textContent = `Offline app setup failed: ${error.message}`;
+  });
+}
 
 refresh();
 window.setInterval(refresh, 1000);

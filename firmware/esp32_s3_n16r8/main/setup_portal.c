@@ -65,7 +65,52 @@ static bool decode_form_value(const char *source, char *destination, size_t capa
     return true;
 }
 
-static bool parse_form(char *body, hub_settings_t *settings, char token[17])
+static bool escape_html_attribute(const char *source, char *destination, size_t capacity)
+{
+    size_t written = 0;
+    for (const char *cursor = source; *cursor != '\0'; ++cursor) {
+        const char *replacement = NULL;
+        switch (*cursor) {
+        case '&':
+            replacement = "&amp;";
+            break;
+        case '<':
+            replacement = "&lt;";
+            break;
+        case '>':
+            replacement = "&gt;";
+            break;
+        case '"':
+            replacement = "&quot;";
+            break;
+        case '\'':
+            replacement = "&#39;";
+            break;
+        default:
+            if (written + 1 >= capacity) {
+                return false;
+            }
+            destination[written++] = *cursor;
+            continue;
+        }
+
+        size_t length = strlen(replacement);
+        if (written + length >= capacity) {
+            return false;
+        }
+        memcpy(destination + written, replacement, length);
+        written += length;
+    }
+
+    destination[written] = '\0';
+    return true;
+}
+
+static bool parse_form(
+    char *body,
+    hub_settings_t *settings,
+    char token[17],
+    char password_action[8])
 {
     enum {
         FIELD_UPLINK_SSID = 1 << 0,
@@ -73,7 +118,8 @@ static bool parse_form(char *body, hub_settings_t *settings, char token[17])
         FIELD_AP_SSID = 1 << 2,
         FIELD_AP_PASSWORD = 1 << 3,
         FIELD_TOKEN = 1 << 4,
-        ALL_FIELDS = (1 << 5) - 1,
+        FIELD_UPLINK_PASSWORD_ACTION = 1 << 5,
+        REQUIRED_FIELDS = (1 << 6) - 1,
     };
     unsigned int seen = 0;
     char *cursor = body;
@@ -114,6 +160,10 @@ static bool parse_form(char *body, hub_settings_t *settings, char token[17])
             field = FIELD_TOKEN;
             destination = token;
             destination_size = 17;
+        } else if (strcmp(pair, "uplink_password_action") == 0) {
+            field = FIELD_UPLINK_PASSWORD_ACTION;
+            destination = password_action;
+            destination_size = 8;
         } else {
             return false;
         }
@@ -126,15 +176,49 @@ static bool parse_form(char *body, hub_settings_t *settings, char token[17])
         cursor = next;
     }
 
-    return seen == ALL_FIELDS;
+    return seen == REQUIRED_FIELDS;
 }
 
 static esp_err_t index_handler(httpd_req_t *request)
 {
     wifi_ap_record_t access_point;
-    const char *uplink_status =
-        esp_wifi_sta_get_ap_info(&access_point) == ESP_OK ? "Connected" : "Not connected";
-    char page[2048];
+    bool connected = esp_wifi_sta_get_ap_info(&access_point) == ESP_OK;
+    char actual_ssid[HUB_WIFI_SSID_SIZE] = {0};
+    char connected_status[(HUB_WIFI_SSID_SIZE * 5) + 32] = {0};
+    char configured_uplink_ssid[HUB_WIFI_SSID_SIZE * 5] = {0};
+    char configured_ap_ssid[HUB_WIFI_SSID_SIZE * 5] = {0};
+    const hub_settings_t *settings = hub_settings_get();
+    char page[3072];
+
+    if (connected) {
+        memcpy(actual_ssid, access_point.ssid, sizeof(access_point.ssid));
+        actual_ssid[sizeof(actual_ssid) - 1] = '\0';
+    }
+    if (!escape_html_attribute(actual_ssid,
+                               connected_status,
+                               sizeof(connected_status)) ||
+        !escape_html_attribute(settings->uplink_ssid,
+                               configured_uplink_ssid,
+                               sizeof(configured_uplink_ssid)) ||
+        !escape_html_attribute(settings->ap_ssid,
+                               configured_ap_ssid,
+                               sizeof(configured_ap_ssid))) {
+        return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR,
+                                   "Could not render saved network name");
+    }
+    if (connected) {
+        size_t used = strlen(connected_status);
+        size_t remaining = sizeof(connected_status) - used;
+        int status_length = snprintf(connected_status + used, remaining,
+                                     " (connected)");
+        if (status_length < 0 ||
+            (size_t)status_length >= remaining) {
+            return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR,
+                                       "Could not render connection status");
+        }
+    } else {
+        memcpy(connected_status, "Not connected", sizeof("Not connected"));
+    }
 
     int page_length = snprintf(
         page, sizeof(page),
@@ -151,21 +235,30 @@ static esp_err_t index_handler(httpd_req_t *request)
         "<form method=\"post\" action=\"/save\">"
         "<input type=\"hidden\" name=\"token\" value=\"%016llx\">"
         "<label for=\"uplink_ssid\">Home Wi-Fi name (SSID)</label>"
-        "<input id=\"uplink_ssid\" name=\"uplink_ssid\" maxlength=\"32\" autocomplete=\"off\">"
-        "<label for=\"uplink_password\">Home Wi-Fi password</label>"
+        "<input id=\"uplink_ssid\" name=\"uplink_ssid\" maxlength=\"32\" "
+        "autocomplete=\"off\" value=\"%s\">"
+        "<label for=\"uplink_password\">New home Wi-Fi password "
+        "(leave blank to keep saved password)</label>"
         "<input id=\"uplink_password\" name=\"uplink_password\" type=\"password\" "
         "maxlength=\"63\" autocomplete=\"new-password\">"
-        "<small>These values replace the saved settings. Leave both home Wi-Fi "
-        "fields blank for setup-AP-only mode; an open Wi-Fi network may use a "
-        "blank password.</small>"
+        "<label for=\"uplink_password_action\">Password for an open Wi-Fi network</label>"
+        "<select id=\"uplink_password_action\" name=\"uplink_password_action\">"
+        "<option value=\"keep\">Keep the current password</option>"
+        "<option value=\"open\">Use no password</option></select>"
+        "<small>Leave the SSID and password unchanged to keep the current "
+        "connection. Clear the SSID to disable the uplink.</small>"
         "<label for=\"ap_ssid\">WaveWatcher setup network name</label>"
-        "<input id=\"ap_ssid\" name=\"ap_ssid\" maxlength=\"32\" required>"
-        "<label for=\"ap_password\">Setup network password (8-63 characters)</label>"
+        "<input id=\"ap_ssid\" name=\"ap_ssid\" maxlength=\"32\" required value=\"%s\">"
+        "<label for=\"ap_password\">New setup network password "
+        "(leave blank to keep saved password)</label>"
         "<input id=\"ap_password\" name=\"ap_password\" type=\"password\" "
-        "minlength=\"8\" maxlength=\"63\" autocomplete=\"new-password\" required>"
+        "minlength=\"8\" maxlength=\"63\" autocomplete=\"new-password\">"
+        "<small>Setup network passwords must be 8-63 characters.</small>"
         "<button type=\"submit\">Save and restart</button></form></body></html>",
-        uplink_status,
-        (unsigned long long)s_form_token);
+        connected ? connected_status : "Not connected",
+        (unsigned long long)s_form_token,
+        configured_uplink_ssid,
+        configured_ap_ssid);
 
     if (page_length < 0 || (size_t)page_length >= sizeof(page)) {
         return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR,
@@ -202,8 +295,10 @@ static esp_err_t save_handler(httpd_req_t *request)
     body[received] = '\0';
 
     hub_settings_t settings = *hub_settings_get();
+    hub_settings_t saved_settings = settings;
     char token[17] = {0};
-    if (!parse_form(body, &settings, token)) {
+    char password_action[8] = {0};
+    if (!parse_form(body, &settings, token, password_action)) {
         return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "Invalid form");
     }
 
@@ -212,6 +307,21 @@ static esp_err_t save_handler(httpd_req_t *request)
              (unsigned long long)s_form_token);
     if (strcmp(token, expected_token) != 0) {
         return httpd_resp_send_err(request, HTTPD_403_FORBIDDEN, "Refresh the setup page");
+    }
+
+    if (strcmp(password_action, "open") == 0) {
+        settings.uplink_password[0] = '\0';
+    } else if (strcmp(password_action, "keep") != 0) {
+        return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST,
+                                   "Invalid Wi-Fi password action");
+    } else if (settings.uplink_password[0] == '\0') {
+        memcpy(settings.uplink_password, saved_settings.uplink_password,
+               sizeof(settings.uplink_password));
+    }
+
+    if (settings.ap_password[0] == '\0') {
+        memcpy(settings.ap_password, saved_settings.ap_password,
+               sizeof(settings.ap_password));
     }
 
     size_t uplink_ssid_length = strlen(settings.uplink_ssid);
@@ -256,6 +366,7 @@ esp_err_t setup_portal_start(void)
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = 80;
     config.max_uri_handlers = 4;
+    config.stack_size = 6144;
 
     esp_err_t err = httpd_start(&s_server, &config);
     if (err != ESP_OK) {

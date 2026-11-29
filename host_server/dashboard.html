@@ -4,6 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#101820">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="WaveWatcher">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
   <title>WaveWatcher | Live CSI</title>
   <link rel="stylesheet" href="/dashboard.css">
   <script src="/dashboard.js" defer></script>
@@ -20,8 +25,22 @@
         <span id="status-dot" class="status-dot"></span>
         <span id="connection-status">Connecting</span>
         <span id="last-seen" class="muted">Waiting for telemetry</span>
+        <button id="install-app" class="install-button" type="button" hidden>
+          Install app
+        </button>
       </div>
     </header>
+
+    <section class="setup-callout" aria-label="Device Wi-Fi configuration">
+      <div>
+        <p class="eyebrow">DEVICE SETUP</p>
+        <p>To change Wi-Fi, connect your phone or tablet to the WaveWatcher setup
+          network, then open the ESP32 setup page.</p>
+      </div>
+      <a class="setup-button" href="http://192.168.4.1/" target="_blank" rel="noopener">
+        Configure Wi-Fi
+      </a>
+    </section>
 
     <section class="metrics" aria-label="Live telemetry summary">
       <article class="metric-card">

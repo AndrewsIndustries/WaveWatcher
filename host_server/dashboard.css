@@ -55,6 +55,40 @@ h2 { font-size: 1.12rem; letter-spacing: -.02em; }
 .connection { gap: .6rem; flex-wrap: wrap; justify-content: flex-end; }
 .connection .muted { flex-basis: 100%; text-align: right; font-size: .8rem; }
 
+.setup-callout {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1.5rem;
+  margin-bottom: .9rem;
+  padding: .9rem 1.1rem;
+  border: 1px solid rgba(126, 224, 195, .23);
+  border-radius: .8rem;
+  background: rgba(31, 65, 66, .35);
+}
+.setup-callout p:not(.eyebrow) { color: #d3e2e5; font-size: .85rem; line-height: 1.5; }
+.setup-button {
+  flex: 0 0 auto;
+  padding: .65rem .9rem;
+  border-radius: .45rem;
+  background: var(--accent);
+  color: #10251f;
+  font-size: .82rem;
+  font-weight: 750;
+  text-decoration: none;
+}
+.setup-button:hover { background: #a1f0d7; }
+.install-button {
+  padding: .55rem .8rem;
+  border: 1px solid var(--border);
+  border-radius: .45rem;
+  background: var(--surface-raised);
+  color: #eef4f7;
+  font: inherit;
+  font-size: .78rem;
+}
+.install-button:hover { border-color: var(--accent); }
+
 .status-dot {
   width: .65rem;
   height: .65rem;
@@ -126,6 +160,7 @@ footer { gap: 1rem; margin-top: 1rem; font-size: .75rem; }
   .topbar { align-items: flex-start; flex-direction: column; }
   .connection { justify-content: flex-start; }
   .connection .muted { text-align: left; }
+  .setup-callout { align-items: flex-start; flex-direction: column; gap: .8rem; }
   .metric-card { min-height: 112px; padding: .85rem; }
   .metric-card strong { font-size: 1.55rem; }
   .panel { padding: .85rem; }

@@ -1,0 +1,26 @@
+{
+  "id": "/",
+  "name": "WaveWatcher",
+  "short_name": "WaveWatcher",
+  "description": "Live Wi-Fi CSI telemetry and receiver status",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#101820",
+  "theme_color": "#101820",
+  "icons": [
+    {
+      "src": "/icons/wavewatcher-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/wavewatcher-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

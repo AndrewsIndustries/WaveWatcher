@@ -2,6 +2,7 @@ import json
 import math
 import os
 import re
+import ssl
 import threading
 import time
 from collections import deque
@@ -22,6 +23,26 @@ DASHBOARD_PATH = Path(__file__).with_name("dashboard.html")
 STATIC_ASSETS = {
     "/dashboard.css": (Path(__file__).with_name("dashboard.css"), "text/css; charset=utf-8"),
     "/dashboard.js": (Path(__file__).with_name("dashboard.js"), "text/javascript; charset=utf-8"),
+    "/manifest.webmanifest": (
+        Path(__file__).with_name("manifest.webmanifest"),
+        "application/manifest+json; charset=utf-8",
+    ),
+    "/service-worker.js": (
+        Path(__file__).with_name("service-worker.js"),
+        "text/javascript; charset=utf-8",
+    ),
+    "/icons/apple-touch-icon.png": (
+        Path(__file__).with_name("icons") / "apple-touch-icon.png",
+        "image/png",
+    ),
+    "/icons/wavewatcher-192.png": (
+        Path(__file__).with_name("icons") / "wavewatcher-192.png",
+        "image/png",
+    ),
+    "/icons/wavewatcher-512.png": (
+        Path(__file__).with_name("icons") / "wavewatcher-512.png",
+        "image/png",
+    ),
 }
 NODE_ID_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,64}\Z")
 MAC_PATTERN = re.compile(r"(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\Z")
@@ -193,8 +214,8 @@ class DashboardServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, address):
-        self.frame_store = FrameStore()
+    def __init__(self, address, frame_store=None):
+        self.frame_store = frame_store or FrameStore()
         super().__init__(address, DashboardHandler)
 
 
@@ -239,6 +260,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     "script-src 'self'; connect-src 'self'; object-src 'none'; "
                     "base-uri 'none'; frame-ancestors 'none'",
                 )
+            elif path == "/service-worker.js":
+                self.send_header("Service-Worker-Allowed", "/")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -314,19 +337,69 @@ def main():
     host = os.environ.get("WAVEWATCHER_HOST", "0.0.0.0")
     try:
         port = int(os.environ.get("WAVEWATCHER_PORT", "3000"))
+        https_port = int(os.environ.get("WAVEWATCHER_HTTPS_PORT", "3443"))
     except ValueError as error:
-        raise SystemExit("WAVEWATCHER_PORT must be an integer") from error
+        raise SystemExit("Dashboard ports must be integers") from error
     if not 1 <= port <= 65535:
         raise SystemExit("WAVEWATCHER_PORT must be between 1 and 65535")
 
-    server = DashboardServer((host, port))
-    print(f"WaveWatcher dashboard listening on http://{host}:{port}", flush=True)
+    certificate = os.environ.get("WAVEWATCHER_TLS_CERT")
+    private_key = os.environ.get("WAVEWATCHER_TLS_KEY")
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if not certificate and not private_key and local_app_data:
+        certificate_dir = Path(local_app_data) / "WaveWatcher" / "certs"
+        default_certificate = certificate_dir / "dashboard-chain.pem"
+        default_private_key = certificate_dir / "dashboard-key.pem"
+        if default_certificate.exists() and default_private_key.exists():
+            certificate = str(default_certificate)
+            private_key = str(default_private_key)
+
+    if bool(certificate) != bool(private_key):
+        raise SystemExit("Set both WAVEWATCHER_TLS_CERT and WAVEWATCHER_TLS_KEY")
+
+    store = FrameStore()
+    http_server = DashboardServer((host, port), store)
+    https_server = None
+    if certificate and private_key:
+        if not 1 <= https_port <= 65535 or https_port == port:
+            raise SystemExit("WAVEWATCHER_HTTPS_PORT must be a different valid port")
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        try:
+            context.load_cert_chain(certificate, private_key)
+            https_server = DashboardServer((host, https_port), store)
+            https_server.socket = context.wrap_socket(
+                https_server.socket,
+                server_side=True,
+            )
+        except (OSError, ssl.SSLError):
+            http_server.server_close()
+            if https_server:
+                https_server.server_close()
+            raise
+
+    if https_server:
+        https_thread = threading.Thread(
+            target=https_server.serve_forever,
+            name="wavewatcher-https",
+            daemon=True,
+        )
+        https_thread.start()
+        print(
+            f"Secure tablet dashboard listening on https://{host}:{https_port}",
+            flush=True,
+        )
+
+    print(f"Device telemetry endpoint listening on http://{host}:{port}", flush=True)
     try:
-        server.serve_forever()
+        http_server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        server.server_close()
+        http_server.server_close()
+        if https_server:
+            https_server.shutdown()
+            https_server.server_close()
 
 
 if __name__ == "__main__":
