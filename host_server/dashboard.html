@@ -213,6 +213,39 @@
             Clear saved baseline
           </button>
         </div>
+        <div class="network-calibration">
+          <div class="panel-heading">
+            <h3>Multi-node check-in and calibration</h3>
+            <span id="network-calibration-badge" class="status-badge">Not run</span>
+          </div>
+          <p class="control-description">
+            Online nodes exchange authenticated ESP-NOW probes while the hub
+            records a separate live CSI baseline for each receiver.
+          </p>
+          <div class="calibration-controls">
+            <button id="calibrate-node-network" class="connect-button" type="button">
+              Check In &amp; Calibrate Nodes (30s)
+            </button>
+            <progress id="network-calibration-progress" max="30" value="0"></progress>
+          </div>
+          <p id="network-calibration-status" class="metric-note" role="status">
+            Requires at least two online CSI receivers.
+          </p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Probe sender</th><th>Peer</th><th>Probes received</th>
+                  <th>Delivery</th><th>Probe RSSI @ peer</th><th>ACKs</th>
+                  <th>ACK RSSI @ sender</th><th>Round trip</th>
+                </tr>
+              </thead>
+              <tbody id="network-calibration-links-body">
+                <tr><td colspan="8" class="empty">No peer measurements yet</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
       </article>
     </section>
 

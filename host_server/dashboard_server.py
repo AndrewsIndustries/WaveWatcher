@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 
 MAX_BODY_SIZE = 64 * 1024
@@ -36,6 +36,11 @@ BASELINE_MIN_FRAMES = 8
 BASELINE_WINDOW_FRAMES = 30
 LIVE_WINDOW_SECONDS = 5.0
 ONLINE_TIMEOUT_SECONDS = 5.0
+NETWORK_CALIBRATION_SECONDS = 30
+NETWORK_CALIBRATION_RESULT_GRACE_SECONDS = 60
+MAX_NETWORK_CALIBRATION_PARTICIPANTS = 16
+MAX_NETWORK_CALIBRATION_PROBES = 10000
+MIN_NETWORK_CALIBRATION_FRAMES = 8
 DASHBOARD_PATH = Path(__file__).with_name("dashboard.html")
 STATIC_ASSETS = {
     "/dashboard.css": (Path(__file__).with_name("dashboard.css"), "text/css; charset=utf-8"),
@@ -507,6 +512,7 @@ class FrameStore:
         self._mac_aliases = {}
         self._sensor_sequences = {}
         self._sensor_readings = deque(maxlen=MAX_STORED_SENSOR_READINGS)
+        self._network_calibration_capture = None
         self._database = None
         self._retention_days = retention_days
         self._last_retention_check = 0
@@ -767,6 +773,7 @@ class FrameStore:
                         "_received_monotonic": time.monotonic(),
                     }
                 )
+                self._collect_network_calibration_frame(frame)
                 self._stored_count += 1
                 sequences.append(sequence)
 
@@ -900,6 +907,86 @@ class FrameStore:
                 if time.monotonic() - self._last_retention_check >= 3600:
                     self._prune_expired_frames()
         return sequences, accepted_sensor_packets, rejected_sensor_packets
+
+    def begin_network_calibration_capture(
+        self,
+        session_id,
+        participant_ids,
+        duration_seconds,
+    ):
+        with self._lock:
+            now = time.monotonic()
+            self._network_calibration_capture = {
+                "session_id": session_id,
+                "participant_ids": set(participant_ids),
+                "started_monotonic": now,
+                "ends_monotonic": now + duration_seconds,
+                "nodes": {
+                    node_id: {
+                        "sample_count": 0,
+                        "mean": [],
+                        "m2": [],
+                        "variance_mean": 0.0,
+                        "variance_m2": 0.0,
+                    }
+                    for node_id in participant_ids
+                },
+            }
+
+    def _collect_network_calibration_frame(self, frame):
+        capture = self._network_calibration_capture
+        if (
+            not capture
+            or time.monotonic() >= capture["ends_monotonic"]
+            or frame["rx_node_id"] not in capture["participant_ids"]
+        ):
+            return
+
+        subcarriers = frame["subcarriers"]
+        node = capture["nodes"][frame["rx_node_id"]]
+        if node["sample_count"] and len(node["mean"]) != len(subcarriers):
+            return
+
+        node["sample_count"] += 1
+        count = node["sample_count"]
+        if not node["mean"]:
+            node["mean"] = [0.0] * len(subcarriers)
+            node["m2"] = [0.0] * len(subcarriers)
+        for index, value in enumerate(subcarriers):
+            delta = value - node["mean"][index]
+            node["mean"][index] += delta / count
+            node["m2"][index] += delta * (value - node["mean"][index])
+
+        variance = frame["variance"]
+        delta = variance - node["variance_mean"]
+        node["variance_mean"] += delta / count
+        node["variance_m2"] += delta * (variance - node["variance_mean"])
+
+    def network_calibration_capture_state(self, session_id):
+        with self._lock:
+            capture = self._network_calibration_capture
+            if not capture or capture["session_id"] != session_id:
+                return {}
+            profiles = {}
+            for node_id, node in capture["nodes"].items():
+                count = node["sample_count"]
+                profiles[node_id] = {
+                    "sample_count": count,
+                    "mean": list(node["mean"]),
+                    "standard_deviation": [
+                        math.sqrt(value / count) for value in node["m2"]
+                    ] if count else [],
+                    "variance_mean": node["variance_mean"] if count else None,
+                    "variance_standard_deviation": (
+                        math.sqrt(node["variance_m2"] / count) if count else None
+                    ),
+                    "ready": count >= MIN_NETWORK_CALIBRATION_FRAMES,
+                }
+            return {
+                "started_monotonic": capture["started_monotonic"],
+                "ends_monotonic": capture["ends_monotonic"],
+                "node_baselines": profiles,
+            }
 
     def sensor_readings(self):
         with self._lock:
@@ -1375,7 +1462,274 @@ class DashboardServer(ThreadingHTTPServer):
         self.require_auth = require_auth
         self.require_tls_for_ingest = require_tls_for_ingest
         self.tls_enabled = tls_enabled
+        self.network_calibration_lock = threading.RLock()
+        self.network_calibration = None
         super().__init__(address, DashboardHandler)
+
+    def start_network_calibration(self):
+        state = self.frame_store.snapshot()
+        participants = sorted(
+            node["rx_node_id"] for node in state["nodes"] if node["online"]
+        )
+        if len(participants) < 2:
+            raise ValueError("At least two online CSI receivers are required.")
+        if len(participants) > MAX_NETWORK_CALIBRATION_PARTICIPANTS:
+            raise ValueError(
+                f"Calibration supports at most "
+                f"{MAX_NETWORK_CALIBRATION_PARTICIPANTS} online receivers."
+            )
+
+        with self.network_calibration_lock:
+            now = time.monotonic()
+            previous = self.network_calibration
+            if (
+                previous
+                and now < previous["ends_monotonic"]
+                + NETWORK_CALIBRATION_RESULT_GRACE_SECONDS
+            ):
+                raise RuntimeError("A node network calibration is already active.")
+
+            session_id = secrets.token_hex(8)
+            session_key = secrets.token_bytes(32)
+            started_at = datetime.now(timezone.utc)
+            session = {
+                "session_id": session_id,
+                "session_key": session_key,
+                "participants": participants,
+                "started_monotonic": now,
+                "ends_monotonic": now + NETWORK_CALIBRATION_SECONDS,
+                "started_at": started_at.isoformat(timespec="milliseconds"),
+                "ends_at": (
+                    started_at.timestamp() + NETWORK_CALIBRATION_SECONDS
+                ),
+                "results": {},
+            }
+            self.frame_store.begin_network_calibration_capture(
+                session_id,
+                participants,
+                NETWORK_CALIBRATION_SECONDS,
+            )
+            self.network_calibration = session
+        return self.network_calibration_public_state()
+
+    def network_calibration_command(self, node_id):
+        with self.network_calibration_lock:
+            session = self.network_calibration
+            if (
+                not session
+                or node_id not in session["participants"]
+                or time.monotonic()
+                >= session["ends_monotonic"] + NETWORK_CALIBRATION_RESULT_GRACE_SECONDS
+            ):
+                return None
+            return {
+                "session_id": session["session_id"],
+                "session_key": session["session_key"].hex(),
+                "participants": list(session["participants"]),
+                "remaining_ms": max(
+                    0,
+                    int((session["ends_monotonic"] - time.monotonic()) * 1000),
+                ),
+                "probe_interval_ms": 250,
+            }
+
+    def record_network_calibration_result(self, node_id, payload):
+        with self.network_calibration_lock:
+            session = self.network_calibration
+            if not session or payload.get("session_id") != session["session_id"]:
+                raise LookupError("Calibration session is no longer available.")
+            if node_id not in session["participants"]:
+                raise ValueError("Reporting node is not a calibration participant.")
+            if time.monotonic() >= (
+                session["ends_monotonic"] + NETWORK_CALIBRATION_RESULT_GRACE_SECONDS
+            ):
+                raise LookupError("Calibration result arrived after the reporting window.")
+
+            probes_sent = payload.get("probes_sent")
+            links = payload.get("links")
+            if (
+                type(probes_sent) is not int
+                or not 0 <= probes_sent <= MAX_NETWORK_CALIBRATION_PROBES
+                or not isinstance(links, list)
+                or len(links) > len(session["participants"]) - 1
+            ):
+                raise ValueError("Calibration counters or links are invalid.")
+
+            clean_links = {}
+            for link in links:
+                if not isinstance(link, dict):
+                    raise ValueError("Calibration link entry must be an object.")
+                peer_id = link.get("peer_node_id")
+                if (
+                    not isinstance(peer_id, str)
+                    or peer_id == node_id
+                    or peer_id not in session["participants"]
+                    or peer_id in clean_links
+                ):
+                    raise ValueError("Calibration peer is invalid or duplicated.")
+                counters = {}
+                for field in (
+                    "probes_received",
+                    "probe_rssi_samples",
+                    "probe_rssi_sum",
+                    "acks_sent",
+                    "acks_received",
+                    "ack_rssi_samples",
+                    "ack_rssi_sum",
+                    "rtt_samples",
+                    "rtt_total_us",
+                ):
+                    value = link.get(field)
+                    if type(value) is not int:
+                        raise ValueError(f"{field} must be an integer.")
+                    counters[field] = value
+                if (
+                    not 0 <= counters["probes_received"] <= MAX_NETWORK_CALIBRATION_PROBES
+                    or not 0 <= counters["acks_sent"] <= counters["probes_received"]
+                    or not 0 <= counters["acks_received"] <= probes_sent
+                    or not 0 <= counters["probe_rssi_samples"]
+                    <= counters["probes_received"]
+                    or not 0 <= counters["ack_rssi_samples"]
+                    <= counters["acks_received"]
+                    or not 0 <= counters["rtt_samples"]
+                    <= counters["acks_received"]
+                    or not 0 <= counters["rtt_total_us"]
+                    <= counters["rtt_samples"] * 10_000_000
+                ):
+                    raise ValueError("Calibration link counters are out of range.")
+                for sum_field, sample_field in (
+                    ("probe_rssi_sum", "probe_rssi_samples"),
+                    ("ack_rssi_sum", "ack_rssi_samples"),
+                ):
+                    sample_count = counters[sample_field]
+                    if not -127 * sample_count <= counters[sum_field] <= 0:
+                        raise ValueError(f"{sum_field} is outside the RSSI range.")
+                clean_links[peer_id] = counters
+
+            session["results"][node_id] = {
+                "probes_sent": probes_sent,
+                "links": clean_links,
+                "received_at": datetime.now(timezone.utc).isoformat(
+                    timespec="milliseconds"
+                ),
+            }
+
+    def network_calibration_public_state(self):
+        with self.network_calibration_lock:
+            session = self.network_calibration
+            if not session:
+                return {
+                    "status": "idle",
+                    "participants": [],
+                    "reports_received": [],
+                    "node_baselines": {},
+                    "peer_links": [],
+                }
+            session_snapshot = {
+                "session_id": session["session_id"],
+                "participants": list(session["participants"]),
+                "started_at": session["started_at"],
+                "ends_at": datetime.fromtimestamp(
+                    session["ends_at"],
+                    timezone.utc,
+                ).isoformat(timespec="milliseconds"),
+                "started_monotonic": session["started_monotonic"],
+                "ends_monotonic": session["ends_monotonic"],
+                "results": dict(session["results"]),
+            }
+
+        capture = self.frame_store.network_calibration_capture_state(
+            session_snapshot["session_id"]
+        )
+        now = time.monotonic()
+        baseline_profiles = capture.get("node_baselines", {})
+        results = session_snapshot["results"]
+        reports_received = sorted(results)
+        capture_finished = now >= session_snapshot["ends_monotonic"]
+        if not capture_finished:
+            status = "running"
+        elif (
+            len(reports_received) == len(session_snapshot["participants"])
+            and all(
+                baseline_profiles.get(node_id, {}).get("ready")
+                for node_id in session_snapshot["participants"]
+            )
+        ):
+            status = "complete"
+        elif now < (
+            session_snapshot["ends_monotonic"]
+            + NETWORK_CALIBRATION_RESULT_GRACE_SECONDS
+        ):
+            status = "collecting_results"
+        else:
+            status = "partial"
+
+        peer_links = []
+        for from_node in session_snapshot["participants"]:
+            sender = results.get(from_node, {})
+            sender_links = sender.get("links", {})
+            probes_sent = sender.get("probes_sent", 0)
+            for to_node in session_snapshot["participants"]:
+                if from_node == to_node:
+                    continue
+                receiver_link = results.get(to_node, {}).get(
+                    "links",
+                    {},
+                ).get(from_node, {})
+                sender_link = sender_links.get(to_node, {})
+                probes_received = receiver_link.get("probes_received")
+                acks_received = sender_link.get("acks_received")
+                probe_rssi_samples = receiver_link.get("probe_rssi_samples", 0)
+                ack_rssi_samples = sender_link.get("ack_rssi_samples", 0)
+                rtt_samples = sender_link.get("rtt_samples", 0)
+                peer_links.append(
+                    {
+                        "from_node": from_node,
+                        "to_node": to_node,
+                        "probes_sent": probes_sent if from_node in results else None,
+                        "probes_received": probes_received,
+                        "probe_delivery_percent": (
+                            round(100 * probes_received / probes_sent, 1)
+                            if probes_sent and probes_received is not None
+                            else None
+                        ),
+                        "probe_rssi_dbm": (
+                            round(
+                                receiver_link["probe_rssi_sum"]
+                                / probe_rssi_samples,
+                                1,
+                            )
+                            if probe_rssi_samples
+                            else None
+                        ),
+                        "acks_received": acks_received,
+                        "ack_rssi_dbm": (
+                            round(
+                                sender_link["ack_rssi_sum"] / ack_rssi_samples,
+                                1,
+                            )
+                            if ack_rssi_samples
+                            else None
+                        ),
+                        "round_trip_ms": (
+                            round(sender_link["rtt_total_us"] / rtt_samples / 1000, 2)
+                            if rtt_samples
+                            else None
+                        ),
+                    }
+                )
+
+        return {
+            "session_id": session_snapshot["session_id"],
+            "status": status,
+            "participants": session_snapshot["participants"],
+            "reports_received": reports_received,
+            "started_at": session_snapshot["started_at"],
+            "ends_at": session_snapshot["ends_at"],
+            "duration_seconds": NETWORK_CALIBRATION_SECONDS,
+            "node_baselines": baseline_profiles,
+            "peer_links": peer_links,
+        }
 
     def allow_node_request(self, address):
         now = time.monotonic()
@@ -1519,6 +1873,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
         )
         return False
 
+    def _is_authenticated_node(self, node_id):
+        authorization = self.headers.get("Authorization", "")
+        with self.server.node_tokens_lock:
+            expected = self.server.node_tokens.get(node_id)
+        return bool(
+            expected
+            and authorization.startswith("Bearer ")
+            and hmac.compare_digest(authorization[7:], expected)
+        )
+
     def _send_json(self, status, payload):
         body = json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
         self.send_response(status)
@@ -1530,7 +1894,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        path = urlsplit(self.path).path
+        parsed_url = urlsplit(self.path)
+        path = parsed_url.path
         if path in ("/", "/index.html") or path in STATIC_ASSETS:
             asset_path, content_type = (
                 (DASHBOARD_PATH, "text/html; charset=utf-8")
@@ -1573,6 +1938,50 @@ class DashboardHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if path == "/api/network-calibration/node":
+            if not self.server.tls_enabled:
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"error": "Node calibration requires HTTPS"},
+                )
+                return
+            try:
+                node_ids = parse_qs(
+                    parsed_url.query,
+                    keep_blank_values=True,
+                    strict_parsing=True,
+                ).get("node_id", [])
+            except ValueError:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "A valid node_id is required"},
+                )
+                return
+            if (
+                len(node_ids) != 1
+                or not NODE_ID_PATTERN.fullmatch(node_ids[0])
+            ):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "A valid node_id is required"},
+                )
+                return
+            node_id = node_ids[0]
+            if not self._is_authenticated_node(node_id):
+                self._send_json(
+                    HTTPStatus.UNAUTHORIZED,
+                    {"error": "Node credentials are invalid"},
+                )
+                return
+            command = self.server.network_calibration_command(node_id)
+            if command is None:
+                self.send_response(HTTPStatus.NO_CONTENT)
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return
+            self._send_json(HTTPStatus.OK, command)
+            return
+
         token_match = re.fullmatch(
             r"/api/node-requests/([0-9a-f]{32})/token",
             path,
@@ -1613,6 +2022,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
             state = self.server.frame_store.snapshot()
             state.update(self.server.frame_store.discovery_snapshot())
             state["sensor_readings"] = self.server.frame_store.sensor_readings()
+            state["network_calibration"] = (
+                self.server.network_calibration_public_state()
+            )
             self._send_json(HTTPStatus.OK, state)
             return
 
@@ -1660,6 +2072,56 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlsplit(self.path).path
+        if path == "/api/network-calibration":
+            if not self.server.tls_enabled or not self._is_same_origin_request():
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"error": "Network calibration requires same-origin HTTPS"},
+                )
+                return
+            try:
+                session = self.server.start_network_calibration()
+            except ValueError as error:
+                self._send_json(HTTPStatus.CONFLICT, {"error": str(error)})
+                return
+            except RuntimeError as error:
+                self._send_json(HTTPStatus.CONFLICT, {"error": str(error)})
+                return
+            self._send_json(HTTPStatus.ACCEPTED, session)
+            return
+
+        if path == "/api/network-calibration/node/results":
+            if not self.server.tls_enabled:
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"error": "Node calibration results require HTTPS"},
+                )
+                return
+            payload = self._read_json_body(16 * 1024)
+            if payload is None:
+                return
+            node_id = payload.get("node_id")
+            if (
+                not isinstance(node_id, str)
+                or not NODE_ID_PATTERN.fullmatch(node_id)
+                or not self._is_authenticated_node(node_id)
+            ):
+                self._send_json(
+                    HTTPStatus.UNAUTHORIZED,
+                    {"error": "Node credentials are invalid"},
+                )
+                return
+            try:
+                self.server.record_network_calibration_result(node_id, payload)
+            except LookupError as error:
+                self._send_json(HTTPStatus.CONFLICT, {"error": str(error)})
+                return
+            except ValueError as error:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+                return
+            self._send_json(HTTPStatus.ACCEPTED, {"status": "accepted"})
+            return
+
         if path == "/api/mac-aliases":
             if not self.server.tls_enabled or not self._is_same_origin_request():
                 self._send_json(

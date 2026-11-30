@@ -74,6 +74,10 @@ h2 { font-size: 1.12rem; letter-spacing: -.02em; }
 .status-badge.anomaly { border-color: #b66f4a; color: #ffc08f; }
 .calibration-controls { display: flex; align-items: center; gap: .65rem; flex-wrap: wrap; margin-top: .5rem; }
 .calibration-controls progress { flex: 1 1 180px; min-width: 120px; height: .65rem; accent-color: var(--accent); }
+.network-calibration { margin-top: 1rem; padding-top: .9rem; border-top: 1px solid var(--border); }
+.network-calibration h3 { margin: 0; font-size: .92rem; }
+.network-calibration .panel-heading { margin-bottom: .45rem; }
+.network-calibration .table-wrap { margin-top: .65rem; }
 .event-log-drawer { margin-top: .9rem; }
 .event-log-drawer > summary { display: flex; justify-content: space-between; cursor: pointer; font-weight: 700; }
 .event-log-list { display: grid; gap: .35rem; max-height: 240px; margin: .8rem 0 0; padding: 0; overflow-y: auto; list-style: none; }

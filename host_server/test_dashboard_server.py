@@ -784,6 +784,152 @@ class DashboardServerTests(unittest.TestCase):
             )
             restored_store.close()
 
+    def test_network_calibration_captures_independent_node_baselines(self):
+        store = FrameStore()
+        participants = ["receiver-a", "receiver-b"]
+        store.begin_network_calibration_capture("0123456789abcdef", participants, 30)
+
+        for index in range(10):
+            store.add(
+                {
+                    **sample_frame(),
+                    "rx_node_id": "receiver-a",
+                    "variance": float(index),
+                    "subcarriers": [float(index)] * 96,
+                }
+            )
+            store.add(
+                {
+                    **sample_frame(),
+                    "rx_node_id": "receiver-b",
+                    "variance": float(index + 10),
+                    "subcarriers": [float(index + 10)] * 96,
+                }
+            )
+
+        capture = store.network_calibration_capture_state("0123456789abcdef")
+        self.assertEqual(capture["node_baselines"]["receiver-a"]["sample_count"], 10)
+        self.assertEqual(capture["node_baselines"]["receiver-a"]["mean"][0], 4.5)
+        self.assertEqual(capture["node_baselines"]["receiver-b"]["mean"][0], 14.5)
+        self.assertTrue(capture["node_baselines"]["receiver-a"]["ready"])
+        self.assertTrue(capture["node_baselines"]["receiver-b"]["ready"])
+        store.close()
+
+    def test_network_calibration_requires_authenticated_participant_reports(self):
+        tokens = {
+            "receiver-a": "a" * 64,
+            "receiver-b": "b" * 64,
+        }
+        store = FrameStore()
+        store.add({**sample_frame(), "rx_node_id": "receiver-a"})
+        store.add({**sample_frame(), "rx_node_id": "receiver-b"})
+        server = DashboardServer(
+            ("127.0.0.1", 0),
+            frame_store=store,
+            node_tokens=tokens,
+            require_auth=True,
+            tls_enabled=True,
+        )
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base_url = f"http://127.0.0.1:{server.server_port}"
+        try:
+            start_request = urllib.request.Request(
+                f"{base_url}/api/network-calibration",
+                data=b"",
+                headers={
+                    "Origin": f"https://127.0.0.1:{server.server_port}",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(start_request, timeout=2) as response:
+                session = json.load(response)
+                self.assertEqual(response.status, 202)
+            self.assertEqual(session["participants"], ["receiver-a", "receiver-b"])
+
+            command_url = (
+                f"{base_url}/api/network-calibration/node?node_id=receiver-a"
+            )
+            unauthorized = urllib.request.Request(command_url)
+            with self.assertRaises(urllib.error.HTTPError) as context:
+                urllib.request.urlopen(unauthorized, timeout=2)
+            self.assertEqual(context.exception.code, 401)
+            context.exception.close()
+
+            malformed_query = urllib.request.Request(
+                f"{base_url}/api/network-calibration/node?node_id"
+            )
+            with self.assertRaises(urllib.error.HTTPError) as context:
+                urllib.request.urlopen(malformed_query, timeout=2)
+            self.assertEqual(context.exception.code, 400)
+            context.exception.close()
+
+            command = urllib.request.Request(
+                command_url,
+                headers={"Authorization": f"Bearer {tokens['receiver-a']}"},
+            )
+            with urllib.request.urlopen(command, timeout=2) as response:
+                node_command = json.load(response)
+            self.assertEqual(node_command["session_id"], session["session_id"])
+            self.assertEqual(len(node_command["session_key"]), 64)
+
+            def result_payload(node_id, peer_id, counters):
+                return {
+                    "session_id": session["session_id"],
+                    "node_id": node_id,
+                    "probes_sent": 4,
+                    "links": [{"peer_node_id": peer_id, **counters}],
+                }
+
+            common = {
+                "probes_received": 4,
+                "probe_rssi_sum": -200,
+                "probe_rssi_samples": 4,
+                "acks_sent": 4,
+                "acks_received": 3,
+                "ack_rssi_sum": -180,
+                "ack_rssi_samples": 3,
+                "rtt_samples": 3,
+                "rtt_total_us": 15000,
+            }
+            for node_id, peer_id in (
+                ("receiver-a", "receiver-b"),
+                ("receiver-b", "receiver-a"),
+            ):
+                report = urllib.request.Request(
+                    f"{base_url}/api/network-calibration/node/results",
+                    data=json.dumps(
+                        result_payload(node_id, peer_id, common)
+                    ).encode("utf-8"),
+                    headers={
+                        "Authorization": f"Bearer {tokens[node_id]}",
+                        "Content-Type": "application/json",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(report, timeout=2) as response:
+                    self.assertEqual(response.status, 202)
+
+            with urllib.request.urlopen(
+                f"{base_url}/api/state",
+                timeout=2,
+            ) as response:
+                state = json.load(response)
+            link = next(
+                item for item in state["network_calibration"]["peer_links"]
+                if item["from_node"] == "receiver-a"
+                and item["to_node"] == "receiver-b"
+            )
+            self.assertEqual(link["probe_delivery_percent"], 100.0)
+            self.assertEqual(link["probe_rssi_dbm"], -50.0)
+            self.assertEqual(link["ack_rssi_dbm"], -60.0)
+            self.assertEqual(link["round_trip_ms"], 5.0)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+            store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

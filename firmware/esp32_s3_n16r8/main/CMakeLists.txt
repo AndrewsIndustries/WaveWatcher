@@ -6,6 +6,7 @@ idf_component_register(
         "hub_bluetooth.c"
         "wifi_bridge.c"
         "node_coordinator.c"
+        "network_calibration.c"
         "setup_portal.c"
     INCLUDE_DIRS "."
     REQUIRES
@@ -16,6 +17,8 @@ idf_component_register(
         esp_http_client
         esp_http_server
         esp_timer
+        cjson
+        mbedtls
         lwip
         bt
 )

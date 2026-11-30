@@ -7,6 +7,7 @@
 #include "hub_config.h"
 #include "hub_espnow_protocol.h"
 #include "csi_radar.h"
+#include "network_calibration.h"
 
 static const char *TAG = "NODE_COORD";
 
@@ -28,6 +29,7 @@ static bool valid_node_id(const char *node_id, size_t length)
 static void espnow_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data, int len)
 {
     if (!info || !info->src_addr || !data || len <= 0) return;
+    if (network_calibration_handle_packet(info, data, len)) return;
     if ((size_t)len < HUB_ESPNOW_HEADER_LENGTH + HUB_ESPNOW_SIGNATURE_LENGTH ||
         (size_t)len > HUB_ESPNOW_MAX_PACKET_LENGTH) {
         ESP_LOGW(TAG, "Rejected ESP-NOW packet with invalid length %d", len);
@@ -98,6 +100,8 @@ static void espnow_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data,
 void node_coordinator_init(void)
 {
     ESP_ERROR_CHECK(esp_now_init());
+    network_calibration_init();
     ESP_ERROR_CHECK(esp_now_register_recv_cb(espnow_recv_cb));
-    ESP_LOGI(TAG, "WaveWatcherHub Node 1 listening for ESP-NOW frames");
+    network_calibration_start();
+    ESP_LOGI(TAG, "WaveWatcherHub %s listening for ESP-NOW frames", HUB_NODE_ID);
 }

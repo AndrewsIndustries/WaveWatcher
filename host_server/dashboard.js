@@ -35,6 +35,11 @@ const calibrateButton = document.querySelector("#calibrate-baseline");
 const calibrationProgress = document.querySelector("#calibration-progress");
 const calibrationCountdown = document.querySelector("#calibration-countdown");
 const clearBaselineButton = document.querySelector("#clear-baseline");
+const networkCalibrationButton = document.querySelector("#calibrate-node-network");
+const networkCalibrationProgress = document.querySelector("#network-calibration-progress");
+const networkCalibrationBadge = document.querySelector("#network-calibration-badge");
+const networkCalibrationStatus = document.querySelector("#network-calibration-status");
+const networkCalibrationLinksBody = document.querySelector("#network-calibration-links-body");
 const hideRandomizedMacs = document.querySelector("#hide-randomized-macs");
 const BASELINE_STORAGE_KEY = "wavewatcherhub-empty-room-baseline-v1";
 const MAC_ALIASES_STORAGE_KEY = "wavewatcherhub-mac-aliases-v1";
@@ -52,6 +57,7 @@ let replayState = null;
 let calibrationSession = null;
 let calibrationTimer = null;
 let baselineProfile = loadBaselineProfile();
+let savedNetworkCalibrationId = null;
 let macAliases = loadMacAliases();
 let previousSourceMacs = null;
 let previousNodeOnline = new Map();
@@ -84,7 +90,10 @@ function loadStoredJson(key, fallback) {
 
 function loadBaselineProfile() {
   const profile = loadStoredJson(BASELINE_STORAGE_KEY, null);
-  return profile && Array.isArray(profile.mean) && Array.isArray(profile.standard_deviation)
+  return profile && (
+    (Array.isArray(profile.mean) && Array.isArray(profile.standard_deviation)) ||
+    (profile.by_node && typeof profile.by_node === "object" && !Array.isArray(profile.by_node))
+  )
     ? profile
     : null;
 }
@@ -955,14 +964,19 @@ function trackSignalEvents(state) {
 
 function isSignalAnomaly(frame) {
   if (!baselineProfile) return false;
-  const varianceThreshold = baselineProfile.variance_mean +
-    3 * baselineProfile.variance_standard_deviation;
+  const nodeProfile = baselineProfile.by_node &&
+    baselineProfile.by_node[frame.rx_node_id];
+  const profile = nodeProfile ||
+    (Array.isArray(baselineProfile.mean) ? baselineProfile : null);
+  if (!profile) return false;
+  const varianceThreshold = profile.variance_mean +
+    3 * profile.variance_standard_deviation;
   if (Number.isFinite(frame.variance) && frame.variance > varianceThreshold) return true;
   if (!Array.isArray(frame.subcarriers)) return false;
   return frame.subcarriers.some((value, index) => {
-    if (!Number.isFinite(value) || index >= baselineProfile.mean.length) return false;
-    const sigma = baselineProfile.standard_deviation[index] || 0;
-    return Math.abs(value - baselineProfile.mean[index]) > 3 * Math.max(sigma, 1e-6);
+    if (!Number.isFinite(value) || index >= profile.mean.length) return false;
+    const sigma = profile.standard_deviation[index] || 0;
+    return Math.abs(value - profile.mean[index]) > 3 * Math.max(sigma, 1e-6);
   });
 }
 
@@ -1011,6 +1025,7 @@ function finishCalibration() {
       varianceValues.length,
   );
   baselineProfile = {
+    ...(baselineProfile || {}),
     mean,
     standard_deviation: standardDeviation,
     variance_mean: varianceMean,
@@ -1035,7 +1050,11 @@ function renderBaselineStatus(latest) {
     badge.className = "status-badge calibrating";
     return;
   }
-  if (!baselineProfile) {
+  const profileForLatest = latest && baselineProfile
+    ? (baselineProfile.by_node && baselineProfile.by_node[latest.rx_node_id]) ||
+      (Array.isArray(baselineProfile.mean) ? baselineProfile : null)
+    : null;
+  if (!profileForLatest) {
     badge.textContent = "Uncalibrated";
     badge.className = "status-badge";
     return;
@@ -1047,6 +1066,151 @@ function renderBaselineStatus(latest) {
   }
   badge.textContent = "Baseline Locked (Quiet)";
   badge.className = "status-badge locked";
+}
+
+function formatCalibrationValue(value, suffix = "") {
+  return Number.isFinite(value) ? `${value}${suffix}` : "—";
+}
+
+function saveNetworkBaselines(calibration) {
+  if (savedNetworkCalibrationId === calibration.session_id) return;
+  savedNetworkCalibrationId = calibration.session_id;
+  const readyProfiles = Object.fromEntries(
+    Object.entries(calibration.node_baselines || {})
+      .filter(([, profile]) =>
+        profile.ready &&
+        Array.isArray(profile.mean) &&
+        Array.isArray(profile.standard_deviation),
+      )
+      .map(([nodeId, profile]) => [nodeId, profile]),
+  );
+  if (!Object.keys(readyProfiles).length) return;
+  baselineProfile = {
+    ...(baselineProfile || {}),
+    by_node: {
+      ...((baselineProfile && baselineProfile.by_node) || {}),
+      ...readyProfiles,
+    },
+    network_calibration_at: new Date().toISOString(),
+  };
+  try {
+    saveStoredJson(BASELINE_STORAGE_KEY, baselineProfile);
+  } catch (error) {
+    networkCalibrationStatus.textContent =
+      `Calibration completed, but local profiles could not be saved: ${error.message}`;
+  }
+}
+
+function renderNetworkCalibration(calibration) {
+  const status = calibration.status || "idle";
+  const participants = calibration.participants || [];
+  const active = status === "running" || status === "collecting_results";
+  const onlineCount = (lastState && lastState.nodes || [])
+    .filter((node) => node.online).length;
+  networkCalibrationButton.disabled =
+    replayMode || active || (status === "idle" && onlineCount < 2);
+
+  const badgeLabels = {
+    idle: "Not run",
+    running: "Checking in",
+    collecting_results: "Finishing",
+    complete: "Complete",
+    partial: "Partial",
+  };
+  networkCalibrationBadge.textContent = badgeLabels[status] || "Unknown";
+  networkCalibrationBadge.className = `status-badge${
+    status === "running" || status === "collecting_results"
+      ? " calibrating"
+      : status === "complete"
+        ? " locked"
+        : status === "partial"
+          ? " anomaly"
+          : ""
+  }`;
+
+  if (status === "running") {
+    const start = Date.parse(calibration.started_at);
+    const end = Date.parse(calibration.ends_at);
+    const duration = Number(calibration.duration_seconds) || 30;
+    const remaining = Number.isFinite(end) ? Math.max(0, (end - Date.now()) / 1000) : duration;
+    networkCalibrationProgress.value = Math.max(0, duration - remaining);
+    const counts = Object.entries(calibration.node_baselines || {})
+      .map(([nodeId, profile]) => `${nodeId}: ${profile.sample_count} CSI frames`)
+      .join(" · ");
+    const elapsedLabel = Number.isFinite(start)
+      ? `${Math.max(0, Math.ceil(remaining))}s remaining`
+      : "starting";
+    networkCalibrationStatus.textContent =
+      `${participants.join(", ")} · ${elapsedLabel}${counts ? ` · ${counts}` : ""}`;
+  } else if (status === "collecting_results") {
+    networkCalibrationProgress.value = calibration.duration_seconds || 30;
+    networkCalibrationStatus.textContent =
+      `Radio session ended; received ${calibration.reports_received.length} of ` +
+      `${participants.length} node reports.`;
+  } else if (status === "complete") {
+    networkCalibrationProgress.value = calibration.duration_seconds || 30;
+    saveNetworkBaselines(calibration);
+    const counts = Object.entries(calibration.node_baselines || {})
+      .map(([nodeId, profile]) => `${nodeId}: ${profile.sample_count} CSI frames`)
+      .join(" · ");
+    networkCalibrationStatus.textContent =
+      `All ${participants.length} nodes reported. Per-node CSI baselines locked. ${counts}`;
+  } else if (status === "partial") {
+    networkCalibrationProgress.value = calibration.duration_seconds || 30;
+    saveNetworkBaselines(calibration);
+    const missingReports = participants.filter(
+      (nodeId) => !(calibration.reports_received || []).includes(nodeId),
+    );
+    const missingBaselines = participants.filter(
+      (nodeId) => !(calibration.node_baselines || {})[nodeId]?.ready,
+    );
+    const missing = [
+      missingReports.length ? `radio reports missing: ${missingReports.join(", ")}` : "",
+      missingBaselines.length ? `CSI baselines missing: ${missingBaselines.join(", ")}` : "",
+    ].filter(Boolean);
+    networkCalibrationStatus.textContent =
+      `Partial calibration${missing.length ? ` — ${missing.join("; ")}` : ""}.`;
+  } else {
+    networkCalibrationProgress.value = 0;
+    networkCalibrationStatus.textContent = onlineCount < 2
+      ? `Requires at least two online CSI receivers; currently ${onlineCount} online.`
+      : "Ready. Nodes exchange authenticated ESP-NOW probes and the hub records per-node CSI baselines.";
+  }
+
+  const links = calibration.peer_links || [];
+  const rows = links.map((link) => {
+    const row = document.createElement("tr");
+    const values = [
+      link.from_node,
+      link.to_node,
+      link.probes_received === null || link.probes_received === undefined
+        ? "—"
+        : `${link.probes_received}/${link.probes_sent ?? "—"}`,
+      formatCalibrationValue(link.probe_delivery_percent, "%"),
+      formatCalibrationValue(link.probe_rssi_dbm, " dBm"),
+      link.acks_received === null || link.acks_received === undefined
+        ? "—"
+        : String(link.acks_received),
+      formatCalibrationValue(link.ack_rssi_dbm, " dBm"),
+      formatCalibrationValue(link.round_trip_ms, " ms"),
+    ];
+    values.forEach((value) => {
+      const cell = document.createElement("td");
+      cell.textContent = value;
+      row.append(cell);
+    });
+    return row;
+  });
+  if (!rows.length) {
+    const row = document.createElement("tr");
+    const cell = document.createElement("td");
+    cell.colSpan = 8;
+    cell.className = "empty";
+    cell.textContent = "No peer measurements yet";
+    row.append(cell);
+    rows.push(row);
+  }
+  networkCalibrationLinksBody.replaceChildren(...rows);
 }
 
 function startCalibration() {
@@ -1070,6 +1234,31 @@ function startCalibration() {
       `${Math.max(0, Math.ceil(30 - elapsed))} seconds remaining · ${calibrationSession.frames.length} unique frames`;
     if (elapsed >= 30) finishCalibration();
   }, 250);
+}
+
+async function startNetworkCalibration() {
+  if (replayMode) {
+    networkCalibrationStatus.textContent =
+      "Switch to live telemetry to calibrate connected nodes.";
+    return;
+  }
+  networkCalibrationButton.disabled = true;
+  networkCalibrationStatus.textContent = "Starting authenticated node check-in...";
+  try {
+    const calibration = await requestJson(
+      "/api/network-calibration",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+      },
+    );
+    if (lastState) lastState.network_calibration = calibration;
+    renderNetworkCalibration(calibration);
+  } catch (error) {
+    networkCalibrationStatus.textContent =
+      `Could not start node calibration: ${error.message}`;
+    networkCalibrationButton.disabled = false;
+  }
 }
 
 function csvEscape(value) {
@@ -1349,6 +1538,7 @@ function render(state) {
     : "Cross-node analysis requires at least two active receivers.";
   setText("#cross-node-summary", crossNodeDescription);
   renderBaselineStatus(latest);
+  renderNetworkCalibration(state.network_calibration || {});
   setText("#frames-total", state.frames_total.toLocaleString());
   setText("#frame-rate", state.frames_per_second.toFixed(1));
   setText("#rssi", latest ? String(latest.rssi) : "--");
@@ -1474,6 +1664,7 @@ hideRandomizedMacs.addEventListener("change", () => {
 });
 
 calibrateButton.addEventListener("click", startCalibration);
+networkCalibrationButton.addEventListener("click", startNetworkCalibration);
 clearBaselineButton.addEventListener("click", () => {
   try {
     localStorage.removeItem(BASELINE_STORAGE_KEY);

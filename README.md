@@ -188,12 +188,22 @@ an identity or privacy inference. Export CSV or JSONL for retained CSI frames, r
 receiver counters, and ESP-NOW sensor readings; those exports can be loaded in
 Offline replay without connecting hardware. Replay displays recorded values and
 is explicitly labeled as offline; it does not generate simulated measurements.
-The calibration and event log are browser-local dashboard analysis, not a model
-running on the ESP32. With at least two receivers and overlapping host-received
-variance buckets, the host also reports rolling pairwise correlation and labels
-simultaneous spikes as global RF interference or a single-receiver spike as a
-localized-motion candidate. This is a signal classification, not a location
-estimate.
+The single-receiver calibration and event log are browser-local dashboard
+analysis, not a model running on the ESP32. With at least two receivers and
+overlapping host-received variance buckets, the host also reports rolling
+pairwise correlation. It labels simultaneous spikes as global RF interference
+and single-receiver spikes as localized-motion candidates. This is a signal
+classification, not a location estimate.
+
+**Check In & Calibrate Nodes (30s)** runs a separate, real multi-node check. It
+requires at least two online CSI receivers, each running firmware with this
+protocol and its own paired node ID and token. During the same 30-second window,
+the host captures a per-node CSI baseline while nodes exchange HMAC-authenticated
+ESP-NOW probes and acknowledgements. The dashboard reports directional probe
+delivery, receive RSSI, and round-trip measurements, plus each node's baseline
+sample count. Missing reports or insufficient CSI frames produce a partial
+result; the dashboard does not invent or simulate measurements. Rebuild and
+flash the updated firmware to each participating board before using this check.
 
 ### Discovery and Bluetooth limits
 

@@ -1,5 +1,6 @@
 # Generated ESP-IDF and CMake output
 **/build/
+/managed_components/
 sdkconfig
 sdkconfig.old
 
