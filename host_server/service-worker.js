@@ -1,4 +1,4 @@
-const CACHE_NAME = "wavewatcherhub-shell-v13";
+const CACHE_NAME = "wavewatcherhub-shell-v15";
 const APP_SHELL = [
   "/",
   "/dashboard.css",

@@ -1,5 +1,6 @@
 import json
 import hmac
+import hashlib
 import ipaddress
 import math
 import os
@@ -32,6 +33,9 @@ MAX_TREND_POINTS = 180
 MAX_PENDING_NODE_REQUESTS = 64
 MAX_NODE_REQUESTS_PER_MINUTE = 5
 MAX_MAC_ALIASES = 512
+MAX_FIRMWARE_IMAGE_BYTES = 1700 * 1024
+ESP_APP_DESC_VERSION_OFFSET = 48
+ESP_APP_DESC_VERSION_SIZE = 32
 BASELINE_MIN_FRAMES = 8
 BASELINE_WINDOW_FRAMES = 30
 LIVE_WINDOW_SECONDS = 5.0
@@ -67,6 +71,7 @@ STATIC_ASSETS = {
     ),
 }
 NODE_ID_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,64}\Z")
+FIRMWARE_VERSION_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,64}\Z")
 MAC_PATTERN = re.compile(r"(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\Z")
 CAPTURE_COUNTERS = (
     "callbacks",
@@ -92,6 +97,47 @@ SENSOR_UNITS = {
     4: "lux",
     5: "bool",
 }
+
+
+def default_firmware_directory():
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        return Path(local_app_data) / "WaveWatcher" / "firmware"
+    state_home = os.environ.get("XDG_STATE_HOME")
+    if state_home:
+        return Path(state_home) / "WaveWatcher" / "firmware"
+    return Path.home() / ".local" / "state" / "WaveWatcher" / "firmware"
+
+
+def firmware_manifest_message(node_id, metadata):
+    return (
+        "WaveWatcherOTA/1\n"
+        f"{node_id}\n"
+        f"{metadata['version']}\n"
+        f"{metadata['sha256']}\n"
+        f"{metadata['size']}"
+    ).encode("ascii")
+
+
+def extract_esp_firmware_version(image):
+    if (
+        not isinstance(image, bytes)
+        or len(image) < ESP_APP_DESC_VERSION_OFFSET + ESP_APP_DESC_VERSION_SIZE
+        or image[0] != 0xE9
+        or image[32:36] != b"\x32\x54\xcd\xab"
+    ):
+        raise ValueError("Firmware image has no valid ESP application descriptor")
+    raw_version = image[
+        ESP_APP_DESC_VERSION_OFFSET:
+        ESP_APP_DESC_VERSION_OFFSET + ESP_APP_DESC_VERSION_SIZE
+    ].split(b"\0", 1)[0]
+    try:
+        version = raw_version.decode("ascii")
+    except UnicodeDecodeError as error:
+        raise ValueError("Firmware image version is not valid ASCII") from error
+    if not FIRMWARE_VERSION_PATTERN.fullmatch(version):
+        raise ValueError("Firmware image contains an invalid version")
+    return version
 
 
 def _finite_number(value):
@@ -1452,19 +1498,210 @@ class DashboardServer(ThreadingHTTPServer):
         require_auth=False,
         require_tls_for_ingest=False,
         tls_enabled=False,
+        firmware_directory=None,
+        tls_context=None,
     ):
         self.frame_store = frame_store or FrameStore()
         self.node_tokens = node_tokens if node_tokens is not None else {}
         self.node_tokens_file = Path(node_tokens_file) if node_tokens_file else None
+        self.firmware_directory = Path(
+            firmware_directory or default_firmware_directory()
+        )
+        self.firmware_assignments_path = (
+            self.firmware_directory / "assignments.json"
+        )
+        self.firmware_assignments_lock = threading.RLock()
+        self.firmware_assignments = self._load_firmware_assignments()
         self.node_tokens_lock = node_tokens_lock or threading.RLock()
         self.node_request_attempts = {}
         self.node_request_attempts_lock = threading.Lock()
         self.require_auth = require_auth
         self.require_tls_for_ingest = require_tls_for_ingest
         self.tls_enabled = tls_enabled
+        self.tls_context = tls_context
         self.network_calibration_lock = threading.RLock()
         self.network_calibration = None
         super().__init__(address, DashboardHandler)
+
+    def process_request_thread(self, request, client_address):
+        if self.tls_context is not None:
+            try:
+                request.settimeout(5)
+                request = self.tls_context.wrap_socket(request, server_side=True)
+                request.settimeout(None)
+            except OSError as error:
+                print(f"TLS handshake failed: {error}", flush=True)
+                request.close()
+                return
+        super().process_request_thread(request, client_address)
+
+    def _read_firmware_release(self, release_id):
+        if not re.fullmatch(r"[0-9a-f]{64}", release_id):
+            raise ValueError("Firmware release ID is invalid")
+        metadata_path = self.firmware_directory / f"{release_id}.json"
+        try:
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        except FileNotFoundError as error:
+            raise ValueError("Firmware release was not found") from error
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise RuntimeError("Firmware release metadata is unreadable") from error
+        if (
+            not isinstance(metadata, dict)
+            or metadata.get("release_id") != release_id
+            or metadata.get("sha256") != release_id
+            or not isinstance(metadata.get("version"), str)
+            or not FIRMWARE_VERSION_PATTERN.fullmatch(metadata["version"])
+            or type(metadata.get("size")) is not int
+            or not 1 <= metadata["size"] <= MAX_FIRMWARE_IMAGE_BYTES
+        ):
+            raise RuntimeError("Firmware release metadata is invalid")
+        return metadata
+
+    def _load_firmware_assignments(self):
+        try:
+            assignments = json.loads(
+                self.firmware_assignments_path.read_text(encoding="utf-8")
+            )
+        except FileNotFoundError:
+            return {}
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise RuntimeError("Firmware update assignments are unreadable") from error
+        if not isinstance(assignments, dict):
+            raise RuntimeError("Firmware update assignments are invalid")
+        for node_id, release_id in assignments.items():
+            if (
+                not isinstance(node_id, str)
+                or not NODE_ID_PATTERN.fullmatch(node_id)
+                or not isinstance(release_id, str)
+            ):
+                raise RuntimeError("Firmware update assignments are invalid")
+            try:
+                self._read_firmware_release(release_id)
+            except (ValueError, RuntimeError) as error:
+                raise RuntimeError(
+                    f"Firmware assignment for {node_id} is invalid"
+                ) from error
+        return assignments
+
+    def _persist_firmware_assignments(self, assignments):
+        self.firmware_directory.mkdir(parents=True, exist_ok=True)
+        temporary_path = self.firmware_assignments_path.with_name(
+            self.firmware_assignments_path.name + "." + secrets.token_hex(8) + ".tmp"
+        )
+        try:
+            temporary_path.write_text(
+                json.dumps(assignments, separators=(",", ":"), sort_keys=True),
+                encoding="utf-8",
+            )
+            os.replace(temporary_path, self.firmware_assignments_path)
+        except OSError:
+            try:
+                temporary_path.unlink()
+            except FileNotFoundError:
+                pass
+            raise
+
+    def queue_firmware_update(self, node_id, image):
+        if not NODE_ID_PATTERN.fullmatch(node_id):
+            raise ValueError("Node ID is invalid")
+        if (
+            not isinstance(image, bytes)
+            or not 1 <= len(image) <= MAX_FIRMWARE_IMAGE_BYTES
+            or image[0] != 0xE9
+        ):
+            raise ValueError("Firmware image is not a supported ESP application")
+        version = extract_esp_firmware_version(image)
+
+        release_id = hashlib.sha256(image).hexdigest()
+        metadata = {
+            "release_id": release_id,
+            "sha256": release_id,
+            "version": version,
+            "size": len(image),
+        }
+        self.firmware_directory.mkdir(parents=True, exist_ok=True)
+        image_path = self.firmware_directory / f"{release_id}.bin"
+        metadata_path = self.firmware_directory / f"{release_id}.json"
+        if image_path.exists():
+            if hashlib.sha256(image_path.read_bytes()).hexdigest() != release_id:
+                raise RuntimeError("Stored firmware image failed SHA-256 verification")
+            existing_metadata = self._read_firmware_release(release_id)
+            if existing_metadata["version"] != version:
+                raise ValueError("This image is already registered with another version")
+        else:
+            temporary_path = image_path.with_name(
+                image_path.name + "." + secrets.token_hex(8) + ".tmp"
+            )
+            try:
+                temporary_path.write_bytes(image)
+                os.replace(temporary_path, image_path)
+            except OSError:
+                try:
+                    temporary_path.unlink()
+                except FileNotFoundError:
+                    pass
+                raise
+            metadata_temp_path = metadata_path.with_name(
+                metadata_path.name + "." + secrets.token_hex(8) + ".tmp"
+            )
+            try:
+                metadata_temp_path.write_text(
+                    json.dumps(metadata, separators=(",", ":"), sort_keys=True),
+                    encoding="utf-8",
+                )
+                os.replace(metadata_temp_path, metadata_path)
+            except OSError:
+                try:
+                    metadata_temp_path.unlink()
+                except FileNotFoundError:
+                    pass
+                raise
+
+        with self.firmware_assignments_lock:
+            updated_assignments = dict(self.firmware_assignments)
+            updated_assignments[node_id] = release_id
+            self._persist_firmware_assignments(updated_assignments)
+            self.firmware_assignments = updated_assignments
+        return metadata
+
+    def queued_firmware_update(self, node_id, current_version):
+        with self.firmware_assignments_lock:
+            release_id = self.firmware_assignments.get(node_id)
+            if not release_id:
+                return None
+            metadata = self._read_firmware_release(release_id)
+            if metadata["version"] == current_version:
+                updated_assignments = dict(self.firmware_assignments)
+                del updated_assignments[node_id]
+                self._persist_firmware_assignments(updated_assignments)
+                self.firmware_assignments = updated_assignments
+                return None
+            return metadata
+
+    def read_queued_firmware_image(self, node_id, release_id):
+        with self.firmware_assignments_lock:
+            if self.firmware_assignments.get(node_id) != release_id:
+                raise ValueError("Firmware update is not assigned to this node")
+            metadata = self._read_firmware_release(release_id)
+            image_path = self.firmware_directory / f"{release_id}.bin"
+            try:
+                image = image_path.read_bytes()
+            except OSError as error:
+                raise RuntimeError("Firmware image is unavailable") from error
+        if (
+            len(image) != metadata["size"]
+            or hashlib.sha256(image).hexdigest() != metadata["sha256"]
+        ):
+            raise RuntimeError("Stored firmware image failed SHA-256 verification")
+        return metadata, image
+
+    def firmware_update_status(self):
+        with self.firmware_assignments_lock:
+            updates = []
+            for node_id, release_id in sorted(self.firmware_assignments.items()):
+                metadata = self._read_firmware_release(release_id)
+                updates.append({"node_id": node_id, **metadata})
+            return updates
 
     def start_network_calibration(self):
         state = self.frame_store.snapshot()
@@ -1841,6 +2078,34 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return None
         return payload
 
+    def _read_binary_body(self, max_size):
+        content_length = self.headers.get("Content-Length")
+        try:
+            body_size = int(content_length)
+        except (TypeError, ValueError):
+            self._send_json(
+                HTTPStatus.LENGTH_REQUIRED,
+                {"error": "Content-Length required"},
+            )
+            return None
+        if body_size <= 0:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "request body is empty"})
+            return None
+        if body_size > max_size:
+            self._send_json(
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                {"error": "firmware image is too large"},
+            )
+            return None
+        body = self.rfile.read(body_size)
+        if len(body) != body_size:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": "incomplete request body"},
+            )
+            return None
+        return body
+
     def _is_local_approver(self):
         try:
             address = ipaddress.ip_address(self.client_address[0])
@@ -1927,6 +2192,153 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            return
+
+        if path == "/api/firmware/updates":
+            if not self._require_local_approver():
+                return
+            try:
+                updates = self.server.firmware_update_status()
+            except (OSError, RuntimeError, ValueError):
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {"error": "Firmware update status is unavailable"},
+                )
+                return
+            self._send_json(HTTPStatus.OK, {"updates": updates})
+            return
+
+        if path == "/api/firmware/node":
+            if not self.server.tls_enabled:
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"error": "Firmware updates require HTTPS"},
+                )
+                return
+            try:
+                query = parse_qs(
+                    parsed_url.query,
+                    keep_blank_values=True,
+                    strict_parsing=True,
+                )
+                node_ids = query.get("node_id", [])
+                versions = query.get("version", [])
+            except ValueError:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "Node ID and current firmware version are required"},
+                )
+                return
+            if (
+                len(node_ids) != 1
+                or not NODE_ID_PATTERN.fullmatch(node_ids[0])
+                or len(versions) != 1
+                or not FIRMWARE_VERSION_PATTERN.fullmatch(versions[0])
+            ):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "Node ID and current firmware version are required"},
+                )
+                return
+            node_id = node_ids[0]
+            if not self._is_authenticated_node(node_id):
+                self._send_json(
+                    HTTPStatus.UNAUTHORIZED,
+                    {"error": "Node credentials are invalid"},
+                )
+                return
+            try:
+                update = self.server.queued_firmware_update(node_id, versions[0])
+            except (OSError, RuntimeError, ValueError):
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {"error": "Firmware update metadata is unavailable"},
+                )
+                return
+            if update is None:
+                self.send_response(HTTPStatus.NO_CONTENT)
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return
+            with self.server.node_tokens_lock:
+                token = self.server.node_tokens.get(node_id)
+            if not token:
+                self._send_json(
+                    HTTPStatus.UNAUTHORIZED,
+                    {"error": "Node credentials are invalid"},
+                )
+                return
+            update["signature"] = hmac.new(
+                token.encode("utf-8"),
+                firmware_manifest_message(node_id, update),
+                hashlib.sha256,
+            ).hexdigest()
+            self._send_json(HTTPStatus.OK, update)
+            return
+
+        if path == "/api/firmware/node/image":
+            if not self.server.tls_enabled:
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"error": "Firmware downloads require HTTPS"},
+                )
+                return
+            try:
+                query = parse_qs(
+                    parsed_url.query,
+                    keep_blank_values=True,
+                    strict_parsing=True,
+                )
+                node_ids = query.get("node_id", [])
+                sha256_values = query.get("sha256", [])
+            except ValueError:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "Node ID and SHA-256 are required"},
+                )
+                return
+            if (
+                len(node_ids) != 1
+                or not NODE_ID_PATTERN.fullmatch(node_ids[0])
+                or len(sha256_values) != 1
+                or not re.fullmatch(r"[0-9a-f]{64}", sha256_values[0])
+            ):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "Node ID and SHA-256 are required"},
+                )
+                return
+            node_id = node_ids[0]
+            if not self._is_authenticated_node(node_id):
+                self._send_json(
+                    HTTPStatus.UNAUTHORIZED,
+                    {"error": "Node credentials are invalid"},
+                )
+                return
+            try:
+                metadata, image = self.server.read_queued_firmware_image(
+                    node_id,
+                    sha256_values[0],
+                )
+            except ValueError:
+                self._send_json(
+                    HTTPStatus.NOT_FOUND,
+                    {"error": "Firmware release was not found for this node"},
+                )
+                return
+            except (OSError, RuntimeError):
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {"error": "Firmware image failed integrity verification"},
+                )
+                return
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Length", str(metadata["size"]))
+            self.end_headers()
+            self.wfile.write(image)
             return
 
         if path == "/api/node-requests":
@@ -2072,6 +2484,53 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlsplit(self.path).path
+        if path == "/api/firmware/update":
+            if not self._require_local_approver():
+                return
+            node_id = self.headers.get("X-Node-Id", "")
+            if not NODE_ID_PATTERN.fullmatch(node_id):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "A valid node ID is required"},
+                )
+                return
+            if self.headers.get_content_type() != "application/octet-stream":
+                self._send_json(
+                    HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                    {"error": "Firmware must be uploaded as application/octet-stream"},
+                )
+                return
+            with self.server.node_tokens_lock:
+                enrolled = node_id in self.server.node_tokens
+            if not enrolled:
+                self._send_json(
+                    HTTPStatus.NOT_FOUND,
+                    {"error": "The target node is not enrolled"},
+                )
+                return
+            image = self._read_binary_body(MAX_FIRMWARE_IMAGE_BYTES)
+            if image is None:
+                return
+            try:
+                release = self.server.queue_firmware_update(
+                    node_id,
+                    image,
+                )
+            except ValueError as error:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+                return
+            except (OSError, RuntimeError):
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {"error": "Firmware release could not be stored"},
+                )
+                return
+            self._send_json(
+                HTTPStatus.ACCEPTED,
+                {"node_id": node_id, **release},
+            )
+            return
+
         if path == "/api/network-calibration":
             if not self.server.tls_enabled or not self._is_same_origin_request():
                 self._send_json(
@@ -2505,10 +2964,7 @@ def main():
             require_auth=True,
             require_tls_for_ingest=True,
             tls_enabled=True,
-        )
-        https_server.socket = context.wrap_socket(
-            https_server.socket,
-            server_side=True,
+            tls_context=context,
         )
     except (OSError, ssl.SSLError):
         http_server.server_close()

@@ -7,6 +7,7 @@ idf_component_register(
         "wifi_bridge.c"
         "node_coordinator.c"
         "network_calibration.c"
+        "node_ota.c"
         "setup_portal.c"
     INCLUDE_DIRS "."
     REQUIRES
@@ -15,6 +16,9 @@ idf_component_register(
         esp_netif
         nvs_flash
         esp_http_client
+        app_update
+        esp_app_format
+        esp_partition
         esp_http_server
         esp_timer
         cjson

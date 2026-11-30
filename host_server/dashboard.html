@@ -61,6 +61,31 @@
       </div>
     </header>
 
+    <section class="radar-panel" aria-label="Live multi-receiver signal view">
+      <div class="radar-heading">
+        <div>
+          <p class="eyebrow">LIVE SIGNAL FIELD</p>
+          <h2>Radio activity</h2>
+          <p class="radar-description">A perspective view of measured signal variation across
+            receivers and recent time. Colors identify transmitters; fading means older
+            measurements, not distance or signal propagation.</p>
+        </div>
+        <span id="radar-status" class="radar-status" role="status">Waiting for telemetry</span>
+      </div>
+      <canvas id="activity-radar" aria-label="Signal variation by receiver and time, colored by transmitter"></canvas>
+      <div class="radar-footer">
+        <div>
+          <p class="radar-label">OBSERVED TRANSMITTERS</p>
+          <ul id="radar-sources" class="radar-sources">
+            <li class="radar-empty">No recent transmitter measurements</li>
+          </ul>
+        </div>
+        <p class="radar-disclaimer">Signal changes are not physical locations or identified objects.</p>
+      </div>
+    </section>
+
+    <details class="management-drawer">
+      <summary>Device setup, node access &amp; firmware</summary>
     <section class="setup-callout" aria-label="Device Wi-Fi configuration">
       <div>
         <p class="eyebrow">DEVICE SETUP</p>
@@ -141,7 +166,7 @@
           <label class="control-field" for="node-request-id">
             Compatible node ID
             <input id="node-request-id" name="node_id" maxlength="64"
-              pattern="[A-Za-z0-9._-]{1,64}" required
+              pattern="[A-Za-z0-9._\-]{1,64}" required
               autocomplete="off" placeholder="for example, sensor-node-2">
           </label>
           <label class="control-field" for="node-request-name">
@@ -184,6 +209,36 @@
       </div>
       <p id="issued-node-token-status" class="metric-note" role="status"></p>
     </section>
+
+    <section id="firmware-update-panel" class="panel firmware-update-panel">
+      <p class="eyebrow">HOST OWNER</p>
+      <h2>Remote firmware update</h2>
+      <p class="control-description">
+        Upload an ESP-IDF application image and queue it for one enrolled node.
+        The embedded version is read from the image. The node verifies the
+        token-authenticated manifest and SHA-256 over HTTPS, installs to its
+        inactive OTA slot, then reboots. Keep the node on stable power.
+      </p>
+      <form id="firmware-update-form" class="firmware-update-form">
+        <label class="control-field" for="firmware-node-id">
+          Target node ID
+          <input id="firmware-node-id" name="node_id" value="wavewatcherhub-node-1"
+            maxlength="64" pattern="[A-Za-z0-9._\-]{1,64}" required autocomplete="off">
+        </label>
+        <label class="control-field" for="firmware-image">
+          ESP-IDF application image (.bin, maximum 1700 KiB)
+          <input id="firmware-image" name="image" type="file" accept=".bin,application/octet-stream" required>
+        </label>
+        <button id="firmware-update-submit" class="connect-button" type="submit">
+          Upload and queue update
+        </button>
+        <p id="firmware-update-status" class="metric-note" role="status">
+          Update controls are available on the host dashboard only.
+        </p>
+        <div id="firmware-update-queue" class="node-requests-list" aria-live="polite"></div>
+      </form>
+    </section>
+    </details>
 
     <section class="insight-grid" aria-label="Local adaptive signal analysis">
       <article class="panel insight-panel">

@@ -1,5 +1,7 @@
+import hashlib
 import hmac
 import json
+import socket
 import sqlite3
 import struct
 import tempfile
@@ -14,6 +16,7 @@ from host_server.dashboard_server import (
     DashboardServer,
     FrameStore,
     _cross_node_signal_summary,
+    firmware_manifest_message,
     validate_espnow_packets,
 )
 
@@ -28,6 +31,15 @@ def sample_frame():
         "variance": 3.25,
         "subcarriers": [float(index) for index in range(96)],
     }
+
+
+def sample_firmware(version="1.0.1"):
+    image = bytearray(1024)
+    image[0] = 0xE9
+    image[32:36] = b"\x32\x54\xcd\xab"
+    encoded_version = version.encode("ascii")
+    image[48:48 + len(encoded_version)] = encoded_version
+    return bytes(image)
 
 
 def signed_espnow_packet(node_id, token, source_mac, sequence, readings):
@@ -54,7 +66,11 @@ def signed_espnow_packet(node_id, token, source_mac, sequence, readings):
 
 class DashboardServerTests(unittest.TestCase):
     def setUp(self):
-        self.server = DashboardServer(("127.0.0.1", 0))
+        self.firmware_tempdir = tempfile.TemporaryDirectory()
+        self.server = DashboardServer(
+            ("127.0.0.1", 0),
+            firmware_directory=self.firmware_tempdir.name,
+        )
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.base_url = f"http://127.0.0.1:{self.server.server_port}"
@@ -63,6 +79,7 @@ class DashboardServerTests(unittest.TestCase):
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(timeout=2)
+        self.firmware_tempdir.cleanup()
 
     def test_ingests_firmware_frame_and_exposes_state(self):
         body = json.dumps(sample_frame()).encode("utf-8")
@@ -476,6 +493,37 @@ class DashboardServerTests(unittest.TestCase):
                 with urllib.request.urlopen(f"{self.base_url}{path}", timeout=2) as response:
                     self.assertEqual(response.status, 200)
                     self.assertTrue(response.headers["Content-Type"].startswith(content_type))
+
+    def test_slow_tls_handshake_does_not_block_other_clients(self):
+        started = threading.Event()
+
+        class HandshakeProbe:
+            def wrap_socket(self, request, server_side):
+                started.set()
+                if request.recv(1) != b"\0":
+                    raise OSError("invalid handshake")
+                return request
+
+        server = DashboardServer(
+            ("127.0.0.1", 0),
+            firmware_directory=self.firmware_tempdir.name,
+            tls_context=HandshakeProbe(),
+        )
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with socket.create_connection(server.server_address, timeout=2):
+                self.assertTrue(started.wait(timeout=2))
+                with socket.create_connection(server.server_address, timeout=2) as client:
+                    client.sendall(
+                        b"\0GET /api/health HTTP/1.1\r\n"
+                        b"Host: localhost\r\nConnection: close\r\n\r\n"
+                    )
+                    self.assertIn(b"200 OK", client.recv(1024))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
 
     def test_rejects_malformed_telemetry(self):
         frame = sample_frame()
@@ -929,6 +977,127 @@ class DashboardServerTests(unittest.TestCase):
             server.server_close()
             thread.join(timeout=2)
             store.close()
+
+    def test_firmware_updates_require_local_https_owner_and_valid_image(self):
+        body = sample_firmware()
+        url = f"{self.base_url}/api/firmware/update"
+        request = urllib.request.Request(
+            url,
+            data=body,
+            headers={
+                "Content-Type": "application/octet-stream",
+                "X-Node-Id": "wavewatcherhub-node-1",
+            },
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as context:
+            urllib.request.urlopen(request, timeout=2)
+        self.assertEqual(context.exception.code, 403)
+        context.exception.close()
+
+        self.server.tls_enabled = True
+        self.server.node_tokens["wavewatcherhub-node-1"] = "n" * 64
+        invalid_image_request = urllib.request.Request(
+            url,
+            data=b"not-an-esp-image",
+            headers={
+                "Content-Type": "application/octet-stream",
+                "Origin": f"https://127.0.0.1:{self.server.server_port}",
+                "X-Node-Id": "wavewatcherhub-node-1",
+            },
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as context:
+            urllib.request.urlopen(invalid_image_request, timeout=2)
+        self.assertEqual(context.exception.code, 400)
+        context.exception.close()
+
+    def test_firmware_update_is_authenticated_persistent_and_hash_verified(self):
+        node_id = "wavewatcherhub-node-1"
+        token = "n" * 64
+        self.server.tls_enabled = True
+        self.server.node_tokens[node_id] = token
+        image = sample_firmware()
+        upload = urllib.request.Request(
+            f"{self.base_url}/api/firmware/update",
+            data=image,
+            headers={
+                "Content-Type": "application/octet-stream",
+                "Origin": f"https://127.0.0.1:{self.server.server_port}",
+                "X-Node-Id": node_id,
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(upload, timeout=2) as response:
+            release = json.load(response)
+            self.assertEqual(response.status, 202)
+        expected_sha256 = hashlib.sha256(image).hexdigest()
+        self.assertEqual(release["sha256"], expected_sha256)
+        self.assertEqual(release["release_id"], expected_sha256)
+        self.assertEqual(release["size"], len(image))
+
+        def authenticated_get(path):
+            return urllib.request.Request(
+                f"{self.base_url}{path}",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+
+        update_url = (
+            f"/api/firmware/node?node_id={node_id}&version=1.0.0"
+        )
+        with urllib.request.urlopen(
+            authenticated_get(update_url),
+            timeout=2,
+        ) as response:
+            manifest = json.load(response)
+        self.assertEqual(manifest["version"], "1.0.1")
+        self.assertEqual(manifest["sha256"], expected_sha256)
+        expected_signature = hmac.new(
+            token.encode("utf-8"),
+            firmware_manifest_message(node_id, manifest),
+            hashlib.sha256,
+        ).hexdigest()
+        self.assertEqual(manifest["signature"], expected_signature)
+
+        wrong_node_image = authenticated_get(
+            f"/api/firmware/node/image?node_id=other-node&sha256={expected_sha256}"
+        )
+        with self.assertRaises(urllib.error.HTTPError) as context:
+            urllib.request.urlopen(wrong_node_image, timeout=2)
+        self.assertEqual(context.exception.code, 401)
+        context.exception.close()
+
+        image_url = (
+            f"/api/firmware/node/image?node_id={node_id}&sha256={expected_sha256}"
+        )
+        with urllib.request.urlopen(
+            authenticated_get(image_url),
+            timeout=2,
+        ) as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.read(), image)
+
+        restored_server = DashboardServer(
+            ("127.0.0.1", 0),
+            firmware_directory=self.firmware_tempdir.name,
+        )
+        try:
+            self.assertEqual(
+                restored_server.firmware_update_status()[0]["node_id"],
+                node_id,
+            )
+        finally:
+            restored_server.server_close()
+
+        current_version_url = (
+            f"/api/firmware/node?node_id={node_id}&version=1.0.1"
+        )
+        with urllib.request.urlopen(
+            authenticated_get(current_version_url),
+            timeout=2,
+        ) as response:
+            self.assertEqual(response.status, 204)
+        self.assertEqual(self.server.firmware_update_status(), [])
 
 
 if __name__ == "__main__":

@@ -170,6 +170,15 @@ ESP32 must be on the home network to send telemetry; setup-AP-only mode is for
 configuration. If the host's IP or certificate changes, update the receiver
 configuration and re-provision its trusted CA before rebuilding/flashing.
 
+The dashboard's radio activity view combines the recent trend samples from
+all receivers. Each transmitter has a consistent color, height represents
+reported variance, and older samples fade over 30 seconds. The receiver lanes
+are categories, not positions, and the visualization does not identify people,
+animals, walls, fences, or other objects. Offline replay uses recorded timestamps.
+An object-level 3D map would require additional mapping sensors (such as
+depth cameras or lidar), device position and orientation tracking, calibration,
+and mapping software; it cannot be derived from the current CSI data alone.
+
 The dashboard's connection drawer checks `/api/health`, reports storage and
 telemetry status, and provides a `curl.exe -k` diagnostic command. The browser
 uses same-origin REST polling with a 3-second timeout and bounded exponential
@@ -260,14 +269,25 @@ weighting: the current firmware payload sends a fixed 96-amplitude array without
 enough packet-layout metadata to identify those bins reliably. Do not infer a
 universal mask from array length alone. Automatic UDP/ICMP stimulation is also
 not used; it changes network traffic and cannot guarantee CSI-compatible
-responses. The existing BLE service exposes status and role control only; it
-does not transmit Wi-Fi credentials or provide OTA updates. Credential
-provisioning and OTA require an authenticated, encrypted protocol and explicit
-owner consent before implementation.
+responses. The BLE service exposes status and role control only; it does not
+transmit Wi-Fi credentials.
 
-The BLE build uses a larger single-app partition table than earlier firmware.
-Flashing a build with this partition layout also updates the partition table;
-the device has no OTA update path, so keep power connected during flashing.
+The host dashboard supports owner-triggered OTA for one enrolled node at a
+time. On the host, upload an ESP-IDF application `.bin` from the local HTTPS
+dashboard and select the target node ID. The server reads the version from the
+image descriptor, stores the image under the local WaveWatcher state directory,
+and queues that release for the selected node. The node polls over
+CA-validated HTTPS with its paired bearer token, verifies a node-token HMAC
+manifest and the downloaded image SHA-256, checks the embedded app version,
+then writes the inactive slot and reboots. Bootloader rollback is enabled; the
+new image is marked valid after the main firmware services start. Keep the hub
+dashboard private and do not forward its ports to the internet.
+
+Each node requires a one-time USB flash to install the dual-slot OTA partition
+layout. Existing single-app firmware cannot change its own partition table
+remotely. The two application slots are 1700 KiB each; the build fails if an
+image exceeds that limit. Keep the device on stable power during the initial
+USB flash and while it installs an OTA image.
 
 For Linux or manual startup, run `python3 host_server/dashboard_server.py`.
 Configure `WAVEWATCHER_TLS_CERT`, `WAVEWATCHER_TLS_KEY`, and

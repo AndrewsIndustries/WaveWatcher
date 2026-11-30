@@ -13,6 +13,11 @@ const nodeRequestForm = document.querySelector("#node-request-form");
 const nodeRequestStatus = document.querySelector("#node-request-status");
 const nodeRequestsList = document.querySelector("#node-requests-list");
 const nodeApprovalNote = document.querySelector("#node-approval-note");
+const firmwareUpdatePanel = document.querySelector("#firmware-update-panel");
+const firmwareUpdateForm = document.querySelector("#firmware-update-form");
+const firmwareUpdateStatus = document.querySelector("#firmware-update-status");
+const firmwareUpdateQueue = document.querySelector("#firmware-update-queue");
+const firmwareUpdateSubmit = document.querySelector("#firmware-update-submit");
 const issuedNodeTokenPanel = document.querySelector("#issued-node-token-panel");
 const issuedNodeToken = document.querySelector("#issued-node-token");
 const issuedNodeTokenNote = document.querySelector("#issued-node-token-note");
@@ -410,6 +415,159 @@ function drawWaterfall(frames) {
   });
 }
 
+const RADAR_WINDOW_MS = 30000;
+const radarSourceColors = new Map();
+
+function radarSourceColor(mac) {
+  if (radarSourceColors.has(mac)) return radarSourceColors.get(mac);
+  let hash = 0;
+  for (const character of mac) hash = ((hash * 31) + character.charCodeAt(0)) >>> 0;
+  let hue = hash % 360;
+  const used = new Set(radarSourceColors.values());
+  for (let attempt = 0; attempt < 360 && used.has(`hsl(${hue} 85% 65%)`); attempt++) {
+    hue = (hue + 137) % 360;
+  }
+  const color = `hsl(${hue} 85% 65%)`;
+  radarSourceColors.set(mac, color);
+  return color;
+}
+
+function drawActivityRadar(state) {
+  const canvas = document.querySelector("#activity-radar");
+  const status = document.querySelector("#radar-status");
+  const legend = document.querySelector("#radar-sources");
+  const samples = (state?.trend || []).filter((frame) =>
+    frame.rx_node_id && frame.tx_mac && Number.isFinite(frame.variance) &&
+    Number.isFinite(Date.parse(frame.received_at)),
+  );
+  const latestTime = samples.reduce(
+    (latest, frame) => Math.max(latest, Date.parse(frame.received_at)), 0,
+  );
+  const now = replayMode ? latestTime : Date.now();
+  const recent = samples
+    .map((frame) => ({ ...frame, age: Math.max(0, now - Date.parse(frame.received_at)) }))
+    .filter((frame) => frame.age < RADAR_WINDOW_MS)
+    .sort((a, b) => b.age - a.age);
+  const receivers = [...new Set(recent.map((frame) => frame.rx_node_id))].sort();
+  const sources = new Map();
+  recent.forEach((frame) => sources.set(String(frame.tx_mac).toUpperCase(), frame));
+  for (const mac of radarSourceColors.keys()) {
+    if (!sources.has(mac)) radarSourceColors.delete(mac);
+  }
+
+  status.textContent = recent.length
+    ? `${replayMode ? "Recorded" : "Recent"} · ${receivers.length} receiver${receivers.length === 1 ? "" : "s"}`
+    : "No recent measurements";
+  legend.replaceChildren();
+  if (!sources.size) {
+    const empty = document.createElement("li");
+    empty.className = "radar-empty";
+    empty.textContent = "No recent transmitter measurements";
+    legend.append(empty);
+  }
+  [...sources.keys()].sort().forEach((mac) => {
+    const item = document.createElement("li");
+    const dot = document.createElement("i");
+    dot.style.backgroundColor = radarSourceColor(mac);
+    const label = document.createElement("span");
+    label.textContent = macAliases[mac] ? `${macAliases[mac]} (${mac})` : mac;
+    item.append(dot, label);
+    legend.append(item);
+  });
+
+  drawChart(canvas, (ctx, width, height) => {
+    ctx.clearRect(0, 0, width, height);
+    const left = Math.min(115, width * .27);
+    const right = width - 18;
+    const top = 32;
+    const bottom = height - 38;
+    const depthX = Math.min((right - left) * .22, 100);
+    const depthY = Math.min((bottom - top) * .30, 95);
+    const plotWidth = Math.max(1, right - left - depthX);
+    const elevation = Math.max(1, (bottom - top - depthY) * .7);
+    const maxVariance = Math.max(1, ...recent.map((frame) => frame.variance));
+    const point = (age, lane, variance = 0) => {
+      const depth = receivers.length > 1 ? lane / (receivers.length - 1) : .5;
+      return {
+        x: left + (1 - age / RADAR_WINDOW_MS) * plotWidth + depth * depthX,
+        y: bottom - depth * depthY - Math.max(0, variance) / maxVariance * elevation,
+      };
+    };
+
+    ctx.font = "11px Segoe UI, sans-serif";
+    ctx.fillStyle = "#87a7b6";
+    ctx.fillText(`VARIATION ↑  ${maxVariance.toFixed(1)} max`, 12, 16);
+    if (!recent.length) {
+      ctx.textAlign = "center";
+      ctx.fillStyle = "#b0c8d3";
+      ctx.fillText("Waiting for recent CSI measurements", width / 2, height / 2);
+      ctx.textAlign = "left";
+      return;
+    }
+
+    ctx.lineWidth = 1;
+    receivers.forEach((receiver, lane) => {
+      const start = point(RADAR_WINDOW_MS, lane);
+      const end = point(0, lane);
+      ctx.strokeStyle = "rgba(110, 178, 195, .25)";
+      ctx.beginPath();
+      ctx.moveTo(start.x, start.y);
+      ctx.lineTo(end.x, end.y);
+      ctx.stroke();
+      ctx.fillStyle = "#a9c1cb";
+      ctx.textAlign = "right";
+      ctx.fillText(receiver.length > 15 ? `${receiver.slice(0, 14)}…` : receiver,
+        start.x - 7, start.y + 4);
+    });
+    for (let seconds = 0; seconds <= 30; seconds += 5) {
+      const start = point(seconds * 1000, 0);
+      const end = point(seconds * 1000, receivers.length - 1);
+      ctx.strokeStyle = "rgba(110, 178, 195, .15)";
+      ctx.beginPath();
+      ctx.moveTo(start.x, start.y);
+      ctx.lineTo(end.x, end.y);
+      ctx.stroke();
+    }
+
+    const previous = new Map();
+    recent.forEach((frame) => {
+      const mac = String(frame.tx_mac).toUpperCase();
+      const lane = receivers.indexOf(frame.rx_node_id);
+      const current = point(frame.age, lane, frame.variance);
+      const floor = point(frame.age, lane);
+      const key = `${frame.rx_node_id}:${mac}`;
+      const prior = previous.get(key);
+      const color = radarSourceColor(mac);
+      ctx.globalAlpha = Math.max(.08, 1 - frame.age / RADAR_WINDOW_MS);
+      ctx.strokeStyle = color;
+      ctx.fillStyle = color;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(floor.x, floor.y);
+      ctx.lineTo(current.x, current.y);
+      ctx.stroke();
+      if (prior && prior.age - frame.age <= 5000) {
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(prior.x, prior.y);
+        ctx.lineTo(current.x, current.y);
+        ctx.stroke();
+      }
+      ctx.beginPath();
+      ctx.arc(current.x, current.y, 3, 0, Math.PI * 2);
+      ctx.fill();
+      previous.set(key, { ...current, age: frame.age });
+    });
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = "#87a7b6";
+    ctx.textAlign = "left";
+    ctx.fillText("30s AGO", left, height - 8);
+    ctx.textAlign = "right";
+    ctx.fillText(replayMode ? "LATEST RECORDED" : "NOW", right, height - 8);
+    ctx.textAlign = "left";
+  });
+}
+
 function drawSignalMap(frames, receiverId) {
   const canvas = document.querySelector("#signal-map");
   const status = document.querySelector("#signal-map-status");
@@ -668,6 +826,39 @@ async function refreshNodeRequests() {
     renderNodeRequests(result.requests);
   } catch (error) {
     nodeApprovalNote.textContent = `Could not load node requests: ${error.message}`;
+  }
+}
+
+function renderFirmwareUpdates(updates) {
+  firmwareUpdateQueue.replaceChildren();
+  if (!updates.length) {
+    const empty = document.createElement("p");
+    empty.className = "empty";
+    empty.textContent = "No firmware updates are queued.";
+    firmwareUpdateQueue.append(empty);
+    return;
+  }
+  updates.forEach((update) => {
+    const item = document.createElement("article");
+    item.className = "node-request-item";
+    const heading = document.createElement("strong");
+    heading.textContent = `${update.node_id}: ${update.version}`;
+    const details = document.createElement("p");
+    details.textContent =
+      `Waiting for node check-in · ${update.size} bytes · SHA-256 ${update.sha256.slice(0, 12)}…`;
+    item.append(heading, details);
+    firmwareUpdateQueue.append(item);
+  });
+}
+
+async function refreshFirmwareUpdates() {
+  if (!isHostDashboard()) return;
+  try {
+    const result = await requestJson("/api/firmware/updates", {}, 0);
+    renderFirmwareUpdates(result.updates || []);
+  } catch (error) {
+    firmwareUpdateStatus.textContent =
+      `Could not load queued firmware updates: ${error.message}`;
   }
 }
 
@@ -1553,6 +1744,7 @@ function render(state) {
   drawTrend(state.trend);
   drawSpectrum(latest ? latest.subcarriers : []);
   drawWaterfall(state.waterfall || []);
+  drawActivityRadar(state);
   drawSignalMap(state.waterfall || [], latest ? latest.rx_node_id : "");
   renderNodes(state.nodes);
   renderSources(state.observed_sources || []);
@@ -1616,12 +1808,18 @@ window.addEventListener("resize", () => {
     drawTrend(lastState.trend);
     drawSpectrum(lastState.latest ? lastState.latest.subcarriers : []);
     drawWaterfall(lastState.waterfall || []);
+    drawActivityRadar(lastState);
     drawSignalMap(
       lastState.waterfall || [],
       lastState.latest ? lastState.latest.rx_node_id : "",
     );
   }
 });
+
+drawActivityRadar(null);
+window.setInterval(() => {
+  if (lastState && !replayMode) drawActivityRadar(lastState);
+}, 1000);
 
 window.addEventListener("beforeinstallprompt", (event) => {
   event.preventDefault();
@@ -1731,6 +1929,69 @@ wifiSetupLink.addEventListener("click", () => {
     "If the setup page does not load, first connect the tablet to the hub's setup Wi-Fi in Android Settings, then retry.";
 });
 
+firmwareUpdatePanel.hidden = !isHostDashboard();
+firmwareUpdateForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const nodeId = document.querySelector("#firmware-node-id").value.trim();
+  const imageInput = document.querySelector("#firmware-image");
+  const image = imageInput.files && imageInput.files[0];
+  if (!image) {
+    firmwareUpdateStatus.textContent = "Choose an ESP-IDF .bin image first.";
+    return;
+  }
+  if (image.size < 1 || image.size > 1700 * 1024) {
+    firmwareUpdateStatus.textContent = "Firmware image must not exceed 1700 KiB.";
+    return;
+  }
+  if (!/^[A-Za-z0-9._-]{1,64}$/.test(nodeId)) {
+    firmwareUpdateStatus.textContent = "Enter a valid node ID.";
+    return;
+  }
+  if (!window.confirm(
+    `Queue this firmware image for ${nodeId}? The node will reboot to install it.`,
+  )) {
+    firmwareUpdateStatus.textContent = "Firmware update canceled.";
+    return;
+  }
+
+  firmwareUpdateSubmit.disabled = true;
+  firmwareUpdateStatus.textContent = `Uploading ${image.name} for ${nodeId}...`;
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 60000);
+  try {
+    const response = await fetch("/api/firmware/update", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "X-Node-Id": nodeId,
+      },
+      body: image,
+      signal: controller.signal,
+      cache: "no-store",
+    });
+    let payload;
+    try {
+      payload = await response.json();
+    } catch (error) {
+      throw new Error(`API returned invalid JSON: ${error.message}`);
+    }
+    if (!response.ok) {
+      throw new Error(payload.error || `HTTP ${response.status}`);
+    }
+    firmwareUpdateStatus.textContent =
+      `Queued ${payload.version} for ${payload.node_id}. The node will update at its next check-in.`;
+    imageInput.value = "";
+    await refreshFirmwareUpdates();
+  } catch (error) {
+    firmwareUpdateStatus.textContent = controller.signal.aborted
+      ? "Firmware upload timed out after 60 seconds."
+      : `Firmware update could not be queued: ${error.message}`;
+  } finally {
+    window.clearTimeout(timeout);
+    firmwareUpdateSubmit.disabled = false;
+  }
+});
+
 nodeRequestForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   const submitButton = nodeRequestForm.querySelector('button[type="submit"]');
@@ -1772,6 +2033,8 @@ copyNodeTokenButton.addEventListener("click", async () => {
 if (isHostDashboard()) {
   refreshNodeRequests();
   window.setInterval(refreshNodeRequests, 5000);
+  refreshFirmwareUpdates();
+  window.setInterval(refreshFirmwareUpdates, 5000);
 } else {
   nodeApprovalNote.textContent =
     "Requests can be submitted from this device. Review and approval are available only on the host computer.";

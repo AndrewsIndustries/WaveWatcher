@@ -4,6 +4,7 @@
 #include "esp_log.h"
 #include "esp_event.h"
 #include "nvs_flash.h"
+#include "esp_ota_ops.h"
 #include "hub_config.h"
 
 extern "C" {
@@ -11,9 +12,21 @@ extern "C" {
     void csi_radar_init(void);
     void node_coordinator_init(void);
     void hub_bluetooth_init(void);
+    void node_ota_start(void);
 }
 
 static const char *TAG = "WAVEWATCHER_HUB";
+
+static void confirm_running_image(void)
+{
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    esp_ota_img_states_t state;
+    if (esp_ota_get_state_partition(running, &state) == ESP_OK &&
+        state == ESP_OTA_IMG_PENDING_VERIFY) {
+        ESP_ERROR_CHECK(esp_ota_mark_app_valid_cancel_rollback());
+        ESP_LOGI(TAG, "OTA image passed startup checks");
+    }
+}
 
 extern "C" void app_main(void)
 {
@@ -37,6 +50,9 @@ extern "C" void app_main(void)
     // 3. Start ESP-NOW discovery and Bluetooth control
     node_coordinator_init();
     hub_bluetooth_init();
+
+    confirm_running_image();
+    node_ota_start();
 
     while (true) {
         vTaskDelay(pdMS_TO_TICKS(15000));
