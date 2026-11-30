@@ -45,10 +45,10 @@
           </div>
         </details>
         <div class="header-tools">
-          <label class="replay-toggle" for="replay-mode">
-            <input id="replay-mode" type="checkbox">
-            Offline replay
-          </label>
+          <div class="segmented-toggle" id="mode-toggle">
+            <button class="toggle-button active" data-mode="live" type="button">Live Telemetry</button>
+            <button class="toggle-button" data-mode="replay" type="button">Offline Replay</button>
+          </div>
           <input id="replay-file" type="file" accept=".jsonl,.ndjson,.csv,.json"
             hidden>
           <span id="replay-status" class="metric-note">Live telemetry mode</span>

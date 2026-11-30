@@ -780,7 +780,7 @@ void network_calibration_start(void)
     BaseType_t control_result = xTaskCreate(
         calibration_control_task,
         "node_cal_control",
-        8192,
+        16384,
         NULL,
         4,
         NULL);

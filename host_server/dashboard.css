@@ -68,6 +68,11 @@ h2 { font-size: 1.12rem; letter-spacing: -.02em; }
 .header-tools { display: flex; align-items: center; justify-content: flex-end; gap: .45rem; flex-wrap: wrap; }
 .replay-toggle, .filter-toggle { display: flex; align-items: center; gap: .4rem; color: var(--muted); font-size: .75rem; }
 .replay-toggle input, .filter-toggle input { accent-color: var(--accent); }
+.segmented-toggle { display: flex; border: 1px solid var(--border); border-radius: .5rem; background: var(--surface); overflow: hidden; }
+.toggle-button { flex: 1; padding: .4rem .7rem; border: none; background: transparent; color: var(--muted); font-size: .75rem; font-weight: 600; cursor: pointer; transition: all .2s; }
+.toggle-button:not(:last-child) { border-right: 1px solid var(--border); }
+.toggle-button.active { background: var(--accent); color: #101820; }
+.toggle-button:hover:not(.active) { background: var(--surface-raised); }
 .status-badge { display: inline-flex; align-items: center; padding: .28rem .55rem; border: 1px solid var(--border); border-radius: 999px; color: var(--muted); font-size: .72rem; white-space: nowrap; }
 .status-badge.calibrating { border-color: var(--accent); color: var(--accent); }
 .status-badge.locked { border-color: #3d9d7e; color: #87e0bc; }

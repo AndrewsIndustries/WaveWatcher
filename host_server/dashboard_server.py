@@ -18,6 +18,9 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
+from base64 import b64encode, b64decode
+import hashlib
+import uuid
 
 
 MAX_BODY_SIZE = 64 * 1024
@@ -45,6 +48,8 @@ NETWORK_CALIBRATION_RESULT_GRACE_SECONDS = 60
 MAX_NETWORK_CALIBRATION_PARTICIPANTS = 16
 MAX_NETWORK_CALIBRATION_PROBES = 10000
 MIN_NETWORK_CALIBRATION_FRAMES = 8
+PER_NODE_RATE_LIMIT_FRAMES_PER_SECOND = 50
+PER_NODE_RATE_LIMIT_BURST_SIZE = 16
 DASHBOARD_PATH = Path(__file__).with_name("dashboard.html")
 STATIC_ASSETS = {
     "/dashboard.css": (Path(__file__).with_name("dashboard.css"), "text/css; charset=utf-8"),
@@ -544,6 +549,43 @@ def _cross_node_signal_summary(frames, now=None):
         "spike_nodes": sorted(spike_nodes),
         "correlation_matrix": correlation_matrix,
     }
+
+
+class TokenBucketLimiter:
+    """Per-node token bucket rate limiter for fair ingestion."""
+    def __init__(self, frames_per_second=PER_NODE_RATE_LIMIT_FRAMES_PER_SECOND,
+                 burst_size=PER_NODE_RATE_LIMIT_BURST_SIZE):
+        self._frames_per_second = frames_per_second
+        self._burst_size = burst_size
+        self._buckets = {}
+        self._lock = threading.Lock()
+
+    def try_consume(self, node_id, frame_count):
+        """
+        Attempt to consume frame_count tokens for node_id.
+        Returns (allowed: bool, seconds_until_retry: float | None)
+        """
+        now = time.time()
+        with self._lock:
+            if node_id not in self._buckets:
+                self._buckets[node_id] = {
+                    'tokens': self._burst_size,
+                    'last_refill': now,
+                }
+            bucket = self._buckets[node_id]
+            
+            time_passed = now - bucket['last_refill']
+            tokens_to_add = time_passed * self._frames_per_second
+            bucket['tokens'] = min(self._burst_size, bucket['tokens'] + tokens_to_add)
+            bucket['last_refill'] = now
+            
+            if bucket['tokens'] >= frame_count:
+                bucket['tokens'] -= frame_count
+                return True, None
+            else:
+                tokens_needed = frame_count - bucket['tokens']
+                seconds_until_retry = tokens_needed / self._frames_per_second
+                return False, seconds_until_retry
 
 
 class FrameStore:
@@ -1515,6 +1557,8 @@ class DashboardServer(ThreadingHTTPServer):
         self.node_tokens_lock = node_tokens_lock or threading.RLock()
         self.node_request_attempts = {}
         self.node_request_attempts_lock = threading.Lock()
+        self.rate_limiter = TokenBucketLimiter()
+        self.ws_manager = WebSocketManager()
         self.require_auth = require_auth
         self.require_tls_for_ingest = require_tls_for_ingest
         self.tls_enabled = tls_enabled
@@ -2032,6 +2076,76 @@ class DashboardServer(ThreadingHTTPServer):
             return request, token
 
 
+class WebSocketManager:
+    """Manages WebSocket connections for real-time telemetry broadcast."""
+    
+    def __init__(self):
+        self._clients = []
+        self._lock = threading.Lock()
+    
+    def add_client(self, ws_connection):
+        with self._lock:
+            self._clients.append(ws_connection)
+    
+    def remove_client(self, ws_connection):
+        with self._lock:
+            if ws_connection in self._clients:
+                self._clients.remove(ws_connection)
+    
+    def broadcast(self, message_type, data):
+        """Broadcast a message to all connected clients."""
+        payload = json.dumps({
+            "type": message_type,
+            "data": data,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }, separators=(",", ":"), allow_nan=False)
+        
+        with self._lock:
+            disconnected = []
+            for client in self._clients:
+                try:
+                    client.send_message(payload)
+                except Exception:
+                    disconnected.append(client)
+            
+            for client in disconnected:
+                try:
+                    self._clients.remove(client)
+                except ValueError:
+                    pass
+
+
+class WebSocketConnection:
+    """Wraps a WebSocket for send operations."""
+    
+    def __init__(self, rfile, wfile):
+        self.rfile = rfile
+        self.wfile = wfile
+        self.is_connected = True
+    
+    def send_message(self, payload):
+        """Send a text WebSocket frame."""
+        if not isinstance(payload, bytes):
+            payload = payload.encode("utf-8")
+        
+        frame = bytearray()
+        frame.append(0x81)
+        payload_len = len(payload)
+        
+        if payload_len < 126:
+            frame.append(payload_len)
+        elif payload_len < 65536:
+            frame.append(126)
+            frame.extend(payload_len.to_bytes(2, 'big'))
+        else:
+            frame.append(127)
+            frame.extend(payload_len.to_bytes(8, 'big'))
+        
+        frame.extend(payload)
+        self.wfile.write(frame)
+        self.wfile.flush()
+
+
 class DashboardHandler(BaseHTTPRequestHandler):
     server_version = "WaveWatcherHubDashboard/1.0"
 
@@ -2148,6 +2262,72 @@ class DashboardHandler(BaseHTTPRequestHandler):
             and hmac.compare_digest(authorization[7:], expected)
         )
 
+    def _handle_websocket_upgrade(self):
+        """Handle WebSocket upgrade request and maintain connection."""
+        upgrade_header = self.headers.get("Upgrade", "").lower()
+        connection_header = self.headers.get("Connection", "").lower()
+        sec_key = self.headers.get("Sec-WebSocket-Key")
+        version = self.headers.get("Sec-WebSocket-Version")
+        
+        if (upgrade_header != "websocket" or "upgrade" not in connection_header
+            or not sec_key or version != "13"):
+            self.send_response(HTTPStatus.BAD_REQUEST)
+            self.end_headers()
+            return
+        
+        magic_string = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        response_key = b64encode(
+            hashlib.sha1((sec_key + magic_string).encode()).digest()
+        ).decode()
+        
+        self.send_response(HTTPStatus.SWITCHING_PROTOCOLS)
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", response_key)
+        self.end_headers()
+        
+        ws_conn = WebSocketConnection(self.rfile, self.wfile)
+        self.server.ws_manager.add_client(ws_conn)
+        
+        try:
+            self._websocket_message_loop(ws_conn)
+        finally:
+            self.server.ws_manager.remove_client(ws_conn)
+    
+    def _websocket_message_loop(self, ws_conn):
+        """Read WebSocket frames and respond to keep-alive pings."""
+        while ws_conn.is_connected:
+            try:
+                frame_data = self.rfile.read(2)
+                if len(frame_data) < 2:
+                    break
+                
+                opcode = frame_data[0] & 0x0F
+                is_masked = (frame_data[1] & 0x80) != 0
+                payload_len = frame_data[1] & 0x7F
+                
+                if payload_len == 126:
+                    payload_len = int.from_bytes(self.rfile.read(2), 'big')
+                elif payload_len == 127:
+                    payload_len = int.from_bytes(self.rfile.read(8), 'big')
+                
+                if is_masked:
+                    mask = self.rfile.read(4)
+                    payload = self.rfile.read(payload_len)
+                    payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+                else:
+                    payload = self.rfile.read(payload_len)
+                
+                if opcode == 0x9:
+                    pong_frame = bytearray([0x8A, 0x00])
+                    self.wfile.write(pong_frame)
+                    self.wfile.flush()
+                elif opcode == 0x8:
+                    ws_conn.is_connected = False
+            except Exception:
+                ws_conn.is_connected = False
+                break
+
     def _send_json(self, status, payload):
         body = json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
         self.send_response(status)
@@ -2161,6 +2341,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed_url = urlsplit(self.path)
         path = parsed_url.path
+        
+        if path == "/ws/telemetry":
+            self._handle_websocket_upgrade()
+            return
+        
         if path in ("/", "/index.html") or path in STATIC_ASSETS:
             asset_path, content_type = (
                 (DASHBOARD_PATH, "text/html; charset=utf-8")
@@ -2836,6 +3021,19 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     {"error": "node is not paired or credentials are invalid"},
                 )
                 return
+
+        allowed, retry_after = self.server.rate_limiter.try_consume(node_id, len(frames))
+        if not allowed:
+            retry_seconds = int(math.ceil(retry_after)) if retry_after else 1
+            self.send_response(HTTPStatus.TOO_MANY_REQUESTS)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Retry-After", str(retry_seconds))
+            self.end_headers()
+            self.wfile.write(json.dumps(
+                {"error": "rate limit exceeded for this node"},
+                separators=(",", ":"),
+            ).encode("utf-8"))
+            return
 
         sequences, accepted_sensor_packets, rejected_sensor_packets = (
             self.server.frame_store.add_many(

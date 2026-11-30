@@ -31,7 +31,7 @@ const diagnosticsMessage = document.querySelector("#diagnostic-message");
 const diagnosticCurl = document.querySelector("#diagnostic-curl");
 const testApiButton = document.querySelector("#test-api-endpoint");
 const copyDiagnosticCurlButton = document.querySelector("#copy-diagnostic-curl");
-const replayModeToggle = document.querySelector("#replay-mode");
+const modeToggle = document.querySelector("#mode-toggle");
 const replayFileInput = document.querySelector("#replay-file");
 const replayStatus = document.querySelector("#replay-status");
 const eventLog = document.querySelector("#event-log");
@@ -1053,19 +1053,66 @@ function renderDiscoveredDevices(devices, bodySelector, countSelector, emptyMess
   const body = document.querySelector(bodySelector);
   const count = document.querySelector(countSelector);
   body.replaceChildren();
-  count.textContent = `${devices.length} reported`;
+  
   if (!devices.length) {
+    count.textContent = "0 reported";
     const row = body.insertRow();
     addCell(row, emptyMessage, "empty");
     row.firstChild.colSpan = 3;
     return;
   }
-  devices.forEach((device) => {
-    const row = body.insertRow();
-    addCell(row, device.name || device.address);
-    addCell(row, `${device.rssi} dBm`);
-    addCell(row, device.node_id);
-  });
+  
+  const isBleDevices = bodySelector.includes("ble");
+  
+  if (isBleDevices) {
+    const grouped = new Map();
+    devices.forEach((device) => {
+      const key = (device.name || device.address).toUpperCase();
+      if (!grouped.has(key)) {
+        grouped.set(key, {
+          name: device.name || device.address,
+          address: device.address,
+          rssi_values: [device.rssi],
+          count: 1,
+          last_seen: device.last_seen || new Date().toISOString(),
+        });
+      } else {
+        const entry = grouped.get(key);
+        entry.rssi_values.push(device.rssi);
+        entry.count += 1;
+        entry.last_seen = device.last_seen || new Date().toISOString();
+      }
+    });
+    
+    count.textContent = `${grouped.size} unique`;
+    
+    grouped.forEach((entry) => {
+      const row = body.insertRow();
+      addCell(row, entry.name);
+      
+      const min_rssi = Math.min(...entry.rssi_values);
+      const max_rssi = Math.max(...entry.rssi_values);
+      const latest_rssi = entry.rssi_values[entry.rssi_values.length - 1];
+      
+      const rssi_display = entry.count > 1 
+        ? `${latest_rssi} dBm (min: ${min_rssi}, max: ${max_rssi})`
+        : `${latest_rssi} dBm`;
+      addCell(row, rssi_display);
+      
+      const age = new Date() - new Date(entry.last_seen);
+      const age_seconds = Math.round(age / 1000);
+      const age_text = age_seconds < 60 ? `now` : `${Math.round(age_seconds / 60)}m ago`;
+      addCell(row, `${entry.count} seen · ${age_text}`);
+    });
+  } else {
+    count.textContent = `${devices.length} reported`;
+    devices.forEach((device) => {
+      const row = body.insertRow();
+      addCell(row, device.name || device.address);
+      addCell(row, `${device.rssi} dBm`);
+      addCell(row, device.node_id);
+    });
+  }
 }
 
 function addSignalEvent(type, description, timestamp, key = "") {
@@ -1371,18 +1418,31 @@ function renderNetworkCalibration(calibration) {
   const links = calibration.peer_links || [];
   const rows = links.map((link) => {
     const row = document.createElement("tr");
+    const delivery = link.probe_delivery_percent ?? -1;
+    const probeRssi = link.probe_rssi_dbm ?? 0;
+    const ackRssi = link.ack_rssi_dbm ?? 0;
+    
+    const isWarning = (delivery < 75 && delivery >= 0) || Math.abs(probeRssi - ackRssi) > 15;
+    if (isWarning) {
+      row.style.opacity = "0.8";
+      row.style.backgroundColor = "rgba(255, 192, 143, 0.1)";
+      row.style.borderLeft = "3px solid #ffba78";
+    }
+    
     const values = [
       link.from_node,
       link.to_node,
       link.probes_received === null || link.probes_received === undefined
         ? "—"
         : `${link.probes_received}/${link.probes_sent ?? "—"}`,
-      formatCalibrationValue(link.probe_delivery_percent, "%"),
+      formatCalibrationValue(link.probe_delivery_percent, "%") + 
+        (delivery < 75 && delivery >= 0 ? " ⚠" : ""),
       formatCalibrationValue(link.probe_rssi_dbm, " dBm"),
       link.acks_received === null || link.acks_received === undefined
         ? "—"
         : String(link.acks_received),
-      formatCalibrationValue(link.ack_rssi_dbm, " dBm"),
+      formatCalibrationValue(link.ack_rssi_dbm, " dBm") +
+        (Math.abs(probeRssi - ackRssi) > 15 ? " ⚠" : ""),
       formatCalibrationValue(link.round_trip_ms, " ms"),
     ];
     values.forEach((value) => {
@@ -1699,10 +1759,14 @@ function render(state) {
         : "Measured signal remains within the saved quiet-room baseline thresholds."
       : insights.recommendation || "Waiting for compatible CSI telemetry.",
   );
+  const baselineFrameCount = baselineProfile && baselineProfile.by_node
+    ? Object.values(baselineProfile.by_node)
+        .reduce((sum, node) => sum + (node.sample_count || 0), 0)
+    : 0;
   setText(
     "#adaptive-confidence",
-    baselineProfile
-      ? `Saved baseline: ${baselineProfile.sample_count} unique frames · per-subcarrier μ ± 3σ`
+    baselineProfile && baselineFrameCount > 0
+      ? `Saved baseline: ${baselineFrameCount} unique frames · per-subcarrier μ ± 3σ`
       : typeof insights.confidence === "number"
       ? `Baseline sample coverage: ${Math.round(insights.confidence * 100)}%`
       : "Baseline coverage unavailable until real samples arrive.",
@@ -1767,6 +1831,115 @@ function render(state) {
   errorLabel.textContent = "";
 }
 
+class WebSocketTransport {
+  constructor() {
+    this.ws = null;
+    this.reconnectAttempt = 0;
+    this.maxReconnectAttempt = 5;
+    this.reconnectDelay = 1000;
+    this.onMessage = null;
+    this.onStatusChange = null;
+  }
+
+  connect() {
+    if (replayMode || this.ws) return;
+    
+    const wsUrl = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/telemetry`;
+    
+    try {
+      this.ws = new WebSocket(wsUrl);
+      this.ws.onopen = () => this._handleOpen();
+      this.ws.onmessage = (event) => this._handleMessage(event);
+      this.ws.onerror = () => this._handleError();
+      this.ws.onclose = () => this._handleClose();
+    } catch (error) {
+      this._handleError();
+    }
+  }
+
+  _handleOpen() {
+    this.reconnectAttempt = 0;
+    this.reconnectDelay = 1000;
+    if (this.onStatusChange) {
+      this.onStatusChange("connected");
+    }
+  }
+
+  _handleMessage(event) {
+    try {
+      const { type, data } = JSON.parse(event.data);
+      if (this.onMessage) {
+        this.onMessage(type, data);
+      }
+    } catch (error) {
+      console.error("WebSocket message parse error:", error);
+    }
+  }
+
+  _handleError() {
+    if (this.onStatusChange) {
+      this.onStatusChange("error");
+    }
+    this._attemptReconnect();
+  }
+
+  _handleClose() {
+    this.ws = null;
+    if (this.onStatusChange && !replayMode) {
+      this.onStatusChange("disconnected");
+    }
+    if (!replayMode) {
+      this._attemptReconnect();
+    }
+  }
+
+  _attemptReconnect() {
+    if (replayMode || this.reconnectAttempt >= this.maxReconnectAttempt) return;
+    
+    this.reconnectAttempt++;
+    this.reconnectDelay = Math.min(15000, this.reconnectDelay * 2);
+    setTimeout(() => this.connect(), this.reconnectDelay);
+  }
+
+  disconnect() {
+    if (this.ws) {
+      this.ws.close();
+      this.ws = null;
+    }
+    this.reconnectAttempt = 0;
+  }
+
+  isConnected() {
+    return this.ws && this.ws.readyState === WebSocket.OPEN;
+  }
+}
+
+const wsTransport = new WebSocketTransport();
+
+function handleWebSocketMessage(type, data) {
+  if (type === "frame" && data) {
+    if (!lastState) lastState = {};
+    lastState.latest = data;
+    refreshFailures = 0;
+    diagnosticsStream.textContent = "WebSocket live";
+    render(lastState);
+  }
+}
+
+function handleWebSocketStatus(status) {
+  if (status === "connected") {
+    setConnection("ok", "Connected");
+    diagnosticsStream.textContent = "WebSocket live";
+  } else if (status === "disconnected") {
+    diagnosticsStream.textContent = "WebSocket disconnected; using REST polling";
+  } else if (status === "error") {
+    diagnosticsStream.textContent = "WebSocket connection error; using REST polling";
+  }
+}
+
+wsTransport.onMessage = handleWebSocketMessage;
+wsTransport.onStatusChange = handleWebSocketStatus;
+
 async function refresh() {
   if (refreshInFlight || replayMode) return;
   refreshInFlight = true;
@@ -1778,7 +1951,9 @@ async function refresh() {
     diagnosticsTls.textContent = location.protocol === "https:"
       ? "Browser accepted HTTPS certificate"
       : "Not using HTTPS";
-    diagnosticsStream.textContent = "REST polling active; WebSocket is not configured";
+    if (!wsTransport.isConnected()) {
+      diagnosticsStream.textContent = "REST polling active; WebSocket not connected";
+    }
     render(state);
     if (!state.frames_total) {
       diagnosticsMessage.textContent = "API is healthy, but no telemetry frames have been received yet.";
@@ -1888,22 +2063,38 @@ copyDiagnosticCurlButton.addEventListener("click", async () => {
   }
 });
 
-replayModeToggle.addEventListener("change", () => {
-  if (!replayModeToggle.checked) {
+modeToggle.addEventListener("click", (event) => {
+  const button = event.target.closest(".toggle-button");
+  if (!button) return;
+  
+  const mode = button.dataset.mode;
+  const isLiveMode = mode === "live";
+  
+  modeToggle.querySelectorAll(".toggle-button").forEach(b => {
+    b.classList.toggle("active", b.dataset.mode === mode);
+  });
+  
+  if (isLiveMode) {
     replayMode = false;
     replayState = null;
     resetEventSession();
     replayFileInput.value = "";
     replayStatus.textContent = "Live telemetry mode";
+    wsTransport.connect();
     refresh();
     return;
   }
+  
+  wsTransport.disconnect();
   replayFileInput.click();
 });
+
 replayFileInput.addEventListener("change", async () => {
   const file = replayFileInput.files && replayFileInput.files[0];
   if (!file) {
-    replayModeToggle.checked = false;
+    modeToggle.querySelectorAll(".toggle-button").forEach(b => {
+      b.classList.toggle("active", b.dataset.mode === "live");
+    });
     return;
   }
   try {
@@ -1911,15 +2102,20 @@ replayFileInput.addEventListener("change", async () => {
   } catch (error) {
     replayMode = false;
     replayState = null;
-    replayModeToggle.checked = false;
+    modeToggle.querySelectorAll(".toggle-button").forEach(b => {
+      b.classList.toggle("active", b.dataset.mode === "live");
+    });
     replayFileInput.value = "";
     replayStatus.textContent = `Replay could not be loaded: ${error.message}`;
     errorLabel.textContent = replayStatus.textContent;
     refresh();
   }
 });
+
 replayFileInput.addEventListener("cancel", () => {
-  replayModeToggle.checked = false;
+  modeToggle.querySelectorAll(".toggle-button").forEach(b => {
+    b.classList.toggle("active", b.dataset.mode === "live");
+  });
 });
 document.querySelector("#export-csv").addEventListener("click", () => exportSession("csv"));
 document.querySelector("#export-jsonl").addEventListener("click", () => exportSession("jsonl"));
@@ -2113,4 +2309,5 @@ if ("serviceWorker" in navigator && window.isSecureContext) {
 }
 
 testApiEndpoint();
+wsTransport.connect();
 refresh();
