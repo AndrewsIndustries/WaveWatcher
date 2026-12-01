@@ -238,6 +238,47 @@
         <div id="firmware-update-queue" class="node-requests-list" aria-live="polite"></div>
       </form>
     </section>
+
+    <section class="spatial-config-section" aria-label="Spatial geometry and room configuration">
+      <article class="panel control-panel">
+        <div>
+          <p class="eyebrow">SPATIAL CONFIGURATION</p>
+          <h2>Room geometry and node coordinates</h2>
+          <p class="control-description">
+            Define your physical room dimensions (width, depth, height in meters) and
+            the exact 3D coordinates (x, y, z) of each receiver node. This enables
+            spatially-aware RF sensing and phase-synchronized multi-node analysis.
+          </p>
+        </div>
+        <form id="room-config-form" class="spatial-form">
+          <fieldset>
+            <legend>Room dimensions</legend>
+            <label class="control-field" for="room-width">
+              Width (meters)
+              <input id="room-width" name="width_m" type="number" step="0.1" min="0.1"
+                placeholder="e.g., 10" autocomplete="off">
+            </label>
+            <label class="control-field" for="room-depth">
+              Depth (meters)
+              <input id="room-depth" name="depth_m" type="number" step="0.1" min="0.1"
+                placeholder="e.g., 8" autocomplete="off">
+            </label>
+            <label class="control-field" for="room-height">
+              Height (meters)
+              <input id="room-height" name="height_m" type="number" step="0.1" min="0.1"
+                placeholder="e.g., 3" autocomplete="off">
+            </label>
+            <button id="save-room-config" class="connect-button" type="button">
+              Save room configuration
+            </button>
+            <p id="room-config-status" class="metric-note" role="status"></p>
+          </fieldset>
+        </form>
+        <div id="node-geometry-list" class="node-geometry-list" aria-live="polite">
+          <p class="metric-note">Load node coordinates...</p>
+        </div>
+      </article>
+    </section>
     </details>
 
     <section class="insight-grid" aria-label="Local adaptive signal analysis">

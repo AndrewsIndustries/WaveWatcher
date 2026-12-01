@@ -2302,6 +2302,124 @@ bluetoothButton.addEventListener("click", async () => {
   }
 });
 
+// Spatial Configuration Handlers
+const roomConfigForm = document.querySelector("#room-config-form");
+const saveRoomConfigButton = document.querySelector("#save-room-config");
+const roomConfigStatus = document.querySelector("#room-config-status");
+const nodeGeometryList = document.querySelector("#node-geometry-list");
+
+async function loadSpatialConfiguration() {
+  try {
+    const response = await fetch("/api/spatial/room-config", {
+      cache: "no-store",
+    });
+    if (!response.ok) return;
+    const { room_config } = await response.json();
+    if (room_config) {
+      document.querySelector("#room-width").value = room_config.width_m || "";
+      document.querySelector("#room-depth").value = room_config.depth_m || "";
+      document.querySelector("#room-height").value = room_config.height_m || "";
+    }
+    
+    const nodesResponse = await fetch("/api/spatial/node-geometry", {
+      cache: "no-store",
+    });
+    if (!nodesResponse.ok) return;
+    const { nodes } = await nodesResponse.json();
+    renderNodeGeometry(nodes || []);
+  } catch (error) {
+    console.error("Failed to load spatial config:", error);
+  }
+}
+
+function renderNodeGeometry(nodes) {
+  if (nodes.length === 0) {
+    nodeGeometryList.innerHTML = "<p class=\"metric-note\">No node coordinates defined yet.</p>";
+    return;
+  }
+  
+  const html = nodes.map(node => `
+    <div class="node-geometry-item" data-node-id="${node.node_id}">
+      <div class="node-geometry-header">
+        <strong>${node.node_id}</strong>
+        <span class="node-coordinates">(${node.x_m.toFixed(2)}, ${node.y_m.toFixed(2)}, ${node.z_m.toFixed(2)})</span>
+      </div>
+      <div class="node-geometry-controls">
+        <input type="number" step="0.1" value="${node.x_m}" placeholder="X (m)" class="coord-input" data-coord="x_m">
+        <input type="number" step="0.1" value="${node.y_m}" placeholder="Y (m)" class="coord-input" data-coord="y_m">
+        <input type="number" step="0.1" value="${node.z_m}" placeholder="Z (m)" class="coord-input" data-coord="z_m">
+        <button class="node-geometry-save connect-button" data-node-id="${node.node_id}" type="button">Update</button>
+      </div>
+    </div>
+  `).join("");
+  
+  nodeGeometryList.innerHTML = html;
+  
+  document.querySelectorAll(".node-geometry-save").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const nodeId = btn.dataset.nodeId;
+      const item = btn.closest(".node-geometry-item");
+      const x_m = parseFloat(item.querySelector('[data-coord="x_m"]').value);
+      const y_m = parseFloat(item.querySelector('[data-coord="y_m"]').value);
+      const z_m = parseFloat(item.querySelector('[data-coord="z_m"]').value);
+      
+      if (isNaN(x_m) || isNaN(y_m) || isNaN(z_m)) {
+        roomConfigStatus.textContent = "Invalid coordinates";
+        return;
+      }
+      
+      try {
+        const response = await fetch("/api/spatial/node-geometry", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ node_id: nodeId, x_m, y_m, z_m }),
+        });
+        if (!response.ok) {
+          const { error } = await response.json();
+          throw new Error(error);
+        }
+        roomConfigStatus.textContent = `Updated ${nodeId} coordinates`;
+      } catch (error) {
+        roomConfigStatus.textContent = `Error: ${error.message}`;
+      }
+    });
+  });
+}
+
+if (saveRoomConfigButton) {
+  saveRoomConfigButton.addEventListener("click", async () => {
+    const width_m = parseFloat(document.querySelector("#room-width").value);
+    const depth_m = parseFloat(document.querySelector("#room-depth").value);
+    const height_m = parseFloat(document.querySelector("#room-height").value);
+    
+    if (isNaN(width_m) || isNaN(depth_m) || isNaN(height_m)) {
+      roomConfigStatus.textContent = "Please enter valid room dimensions";
+      return;
+    }
+    
+    try {
+      saveRoomConfigButton.disabled = true;
+      const response = await fetch("/api/spatial/room-config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ width_m, depth_m, height_m }),
+      });
+      if (!response.ok) {
+        const { error } = await response.json();
+        throw new Error(error);
+      }
+      roomConfigStatus.textContent = "Room configuration saved successfully";
+    } catch (error) {
+      roomConfigStatus.textContent = `Error: ${error.message}`;
+    } finally {
+      saveRoomConfigButton.disabled = false;
+    }
+  });
+}
+
+// Load spatial config on startup
+loadSpatialConfiguration();
+
 if ("serviceWorker" in navigator && window.isSecureContext) {
   navigator.serviceWorker.register("/service-worker.js").catch((error) => {
     errorLabel.textContent = `Offline app setup failed: ${error.message}`;

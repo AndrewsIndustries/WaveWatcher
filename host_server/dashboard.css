@@ -252,6 +252,22 @@ td { padding: .65rem .5rem; border-top: 1px solid rgba(42, 60, 71, .7); white-sp
 .node-status.error { color: #ff9898; }
 .empty { color: var(--muted); text-align: center; }
 
+.spatial-form fieldset { border: none; padding: 0; margin: 0; }
+.spatial-form fieldset legend { font-size: .78rem; font-weight: 650; color: var(--muted); margin-bottom: .5rem; }
+.spatial-form .control-field { display: grid; gap: .5rem; margin-bottom: .8rem; }
+.spatial-form input[type="number"] { padding: .5rem; border: 1px solid rgba(42, 60, 71, .7); border-radius: .3rem; background: rgba(16, 24, 32, .6); color: #c5d3de; font-size: .85rem; }
+.spatial-form input[type="number"]:focus { outline: none; border-color: var(--accent); }
+
+.node-geometry-list { display: grid; gap: .6rem; margin-top: 1rem; }
+.node-geometry-item { padding: .6rem; background: rgba(42, 60, 71, .4); border-radius: .3rem; border: 1px solid rgba(42, 60, 71, .7); }
+.node-geometry-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: .5rem; }
+.node-geometry-header strong { color: #c5d3de; font-size: .85rem; }
+.node-coordinates { color: var(--muted); font-size: .75rem; font-family: monospace; }
+.node-geometry-controls { display: grid; grid-template-columns: 1fr 1fr 1fr auto; gap: .4rem; align-items: flex-end; }
+.node-geometry-controls .coord-input { padding: .4rem; font-size: .75rem; }
+.node-geometry-save { padding: .4rem .6rem; font-size: .75rem; }
+
+
 footer { gap: 1rem; margin-top: 1rem; font-size: .75rem; }
 #api-error { color: #ff9898; text-align: right; }
 

@@ -22,6 +22,8 @@ from base64 import b64encode, b64decode
 import hashlib
 import uuid
 
+from ws_csi_transport import CSIStreamFrame, FrameAlignmentBuffer
+
 
 MAX_BODY_SIZE = 64 * 1024
 MAX_SUBCARRIERS = 256
@@ -162,6 +164,8 @@ def validate_frame(payload):
     tx_mac = payload.get("tx_mac")
     tx_name = payload.get("tx_name")
     timestamp_us = payload.get("timestamp_us")
+    sequence_number = payload.get("sequence_number", 0)
+    sync_seq = payload.get("sync_seq", 0)
     rssi = payload.get("rssi")
     noise_floor = payload.get("noise_floor")
     variance = payload.get("variance")
@@ -182,6 +186,13 @@ def validate_frame(payload):
         or not 0 <= timestamp_us <= 9_223_372_036_854_775_807
     ):
         raise ValueError("timestamp_us is invalid")
+    if (
+        type(sequence_number) is not int
+        or not 0 <= sequence_number <= 0xFFFFFFFF
+    ):
+        raise ValueError("sequence_number is invalid")
+    if type(sync_seq) is not int or not 0 <= sync_seq <= 0xFFFFFFFF:
+        raise ValueError("sync_seq is invalid")
     if type(rssi) is not int or not -127 <= rssi <= 0:
         raise ValueError("rssi is invalid")
     if type(noise_floor) is not int or not -127 <= noise_floor <= 0:
@@ -202,6 +213,8 @@ def validate_frame(payload):
     frame = {
         "rx_node_id": node_id,
         "tx_mac": tx_mac.upper(),
+        "sequence_number": sequence_number,
+        "sync_seq": sync_seq,
         "timestamp_us": timestamp_us,
         "rssi": rssi,
         "noise_floor": noise_floor,
@@ -662,6 +675,23 @@ class FrameStore:
             self._database.execute(
                 "CREATE INDEX IF NOT EXISTS sensor_readings_received_at "
                 "ON sensor_readings(received_at)"
+            )
+            self._database.execute(
+                "CREATE TABLE IF NOT EXISTS room_config ("
+                "room_id INTEGER PRIMARY KEY, "
+                "width_m REAL NOT NULL, depth_m REAL NOT NULL, height_m REAL NOT NULL, "
+                "updated_at TEXT NOT NULL)"
+            )
+            self._database.execute(
+                "CREATE TABLE IF NOT EXISTS node_geometry ("
+                "node_id TEXT PRIMARY KEY, x_m REAL NOT NULL, y_m REAL NOT NULL, "
+                "z_m REAL NOT NULL, updated_at TEXT NOT NULL)"
+            )
+            self._database.execute(
+                "CREATE TABLE IF NOT EXISTS node_phase_calibration ("
+                "node_id TEXT PRIMARY KEY, baseline_subcarrier_amplitudes TEXT, "
+                "baseline_subcarrier_phases TEXT, baseline_variance REAL, "
+                "updated_at TEXT NOT NULL)"
             )
             capture_columns = {
                 row[1]
@@ -1214,6 +1244,64 @@ class FrameStore:
                 self._database.close()
                 self._database = None
 
+    def set_room_config(self, width_m, depth_m, height_m):
+        with self._lock:
+            if not all(isinstance(v, (int, float)) and v > 0 for v in [width_m, depth_m, height_m]):
+                raise ValueError("Room dimensions must be positive numbers")
+            if self._database:
+                self._database.execute(
+                    "INSERT INTO room_config(room_id, width_m, depth_m, height_m, updated_at) "
+                    "VALUES (1, ?, ?, ?, ?) ON CONFLICT(room_id) DO UPDATE SET "
+                    "width_m=excluded.width_m, depth_m=excluded.depth_m, "
+                    "height_m=excluded.height_m, updated_at=excluded.updated_at",
+                    (width_m, depth_m, height_m, datetime.now(timezone.utc).isoformat(timespec="seconds"))
+                )
+                self._database.commit()
+                return {"width_m": width_m, "depth_m": depth_m, "height_m": height_m}
+
+    def get_room_config(self):
+        with self._lock:
+            if self._database:
+                row = self._database.execute(
+                    "SELECT width_m, depth_m, height_m FROM room_config WHERE room_id = 1"
+                ).fetchone()
+                if row:
+                    return {"width_m": row[0], "depth_m": row[1], "height_m": row[2]}
+            return None
+
+    def set_node_geometry(self, node_id, x_m, y_m, z_m):
+        with self._lock:
+            if not all(isinstance(v, (int, float)) for v in [x_m, y_m, z_m]):
+                raise ValueError("Coordinates must be numbers")
+            if self._database:
+                self._database.execute(
+                    "INSERT INTO node_geometry(node_id, x_m, y_m, z_m, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?) ON CONFLICT(node_id) DO UPDATE SET "
+                    "x_m=excluded.x_m, y_m=excluded.y_m, z_m=excluded.z_m, "
+                    "updated_at=excluded.updated_at",
+                    (node_id, x_m, y_m, z_m, datetime.now(timezone.utc).isoformat(timespec="seconds"))
+                )
+                self._database.commit()
+                return {"node_id": node_id, "x_m": x_m, "y_m": y_m, "z_m": z_m}
+
+    def get_node_geometry(self, node_id=None):
+        with self._lock:
+            if self._database:
+                if node_id:
+                    row = self._database.execute(
+                        "SELECT node_id, x_m, y_m, z_m FROM node_geometry WHERE node_id = ?",
+                        (node_id,)
+                    ).fetchone()
+                    if row:
+                        return {"node_id": row[0], "x_m": row[1], "y_m": row[2], "z_m": row[3]}
+                    return None
+                else:
+                    rows = self._database.execute(
+                        "SELECT node_id, x_m, y_m, z_m FROM node_geometry ORDER BY node_id"
+                    ).fetchall()
+                    return [{"node_id": row[0], "x_m": row[1], "y_m": row[2], "z_m": row[3]} for row in rows]
+            return None
+
     def request_node_access(self, node_id, display_name):
         with self._lock:
             if self._database:
@@ -1559,6 +1647,10 @@ class DashboardServer(ThreadingHTTPServer):
         self.node_request_attempts_lock = threading.Lock()
         self.rate_limiter = TokenBucketLimiter()
         self.ws_manager = WebSocketManager()
+        self.frame_alignment_buffer = FrameAlignmentBuffer(
+            max_jitter_ms=5.0,
+            alignment_timeout_ms=50.0,
+        )
         self.require_auth = require_auth
         self.require_tls_for_ingest = require_tls_for_ingest
         self.tls_enabled = tls_enabled
@@ -2328,6 +2420,121 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 ws_conn.is_connected = False
                 break
 
+    def _handle_binary_websocket_upgrade(self):
+        """Handle binary WebSocket upgrade for CSI ingestion."""
+        upgrade_header = self.headers.get("Upgrade", "").lower()
+        connection_header = self.headers.get("Connection", "").lower()
+        sec_key = self.headers.get("Sec-WebSocket-Key")
+        version = self.headers.get("Sec-WebSocket-Version")
+        
+        if (upgrade_header != "websocket" or "upgrade" not in connection_header
+            or not sec_key or version != "13"):
+            self.send_response(HTTPStatus.BAD_REQUEST)
+            self.end_headers()
+            return
+        
+        magic_string = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        response_key = b64encode(
+            hashlib.sha1((sec_key + magic_string).encode()).digest()
+        ).decode()
+        
+        self.send_response(HTTPStatus.SWITCHING_PROTOCOLS)
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", response_key)
+        self.end_headers()
+        
+        try:
+            self._binary_csi_message_loop()
+        except Exception as error:
+            print(f"Binary CSI WebSocket error: {error}", flush=True)
+    
+    def _binary_csi_message_loop(self):
+        """Read binary CSI frames and feed into alignment buffer."""
+        node_id = None
+        frame_count = 0
+        
+        while True:
+            try:
+                # Read WebSocket frame header
+                frame_data = self.rfile.read(2)
+                if len(frame_data) < 2:
+                    break
+                
+                opcode = frame_data[0] & 0x0F
+                is_masked = (frame_data[1] & 0x80) != 0
+                payload_len = frame_data[1] & 0x7F
+                
+                if payload_len == 126:
+                    payload_len = int.from_bytes(self.rfile.read(2), 'big')
+                elif payload_len == 127:
+                    payload_len = int.from_bytes(self.rfile.read(8), 'big')
+                
+                if is_masked:
+                    mask = self.rfile.read(4)
+                    payload = self.rfile.read(payload_len)
+                    payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+                else:
+                    payload = self.rfile.read(payload_len)
+                
+                # Handle WebSocket control frames
+                if opcode == 0x9:  # Ping
+                    pong_frame = bytearray([0x8A, 0x00])
+                    self.wfile.write(pong_frame)
+                    self.wfile.flush()
+                    continue
+                elif opcode == 0x8:  # Close
+                    break
+                elif opcode != 0x2:  # Binary frame
+                    continue
+                
+                # Parse CSI frame
+                try:
+                    csi_frame = CSIStreamFrame.from_binary(payload)
+                    node_id = node_id or csi_frame.rx_node_id
+                    
+                    # Rate limiting and authentication
+                    allowed, _ = self.server.rate_limiter.try_consume(node_id, 1)
+                    if not allowed:
+                        continue
+                    
+                    # Convert CSIStreamFrame to dict for FrameAlignmentBuffer
+                    frame_dict = {
+                        "rx_node_id": csi_frame.rx_node_id,
+                        "sequence_number": csi_frame.sequence_number,
+                        "sync_seq": csi_frame.sync_seq,
+                        "timestamp_us": csi_frame.timestamp_us,
+                        "tx_mac": csi_frame.tx_mac.hex(":").upper(),
+                        "rssi": csi_frame.rssi,
+                        "noise_floor": csi_frame.noise_floor,
+                        "variance": csi_frame.variance,
+                        "subcarriers": csi_frame.subcarriers,
+                    }
+                    
+                    # Feed into frame alignment buffer and collect aligned groups
+                    for aligned_group in self.server.frame_alignment_buffer.add_frame(frame_dict):
+                        self._broadcast_aligned_group(aligned_group, csi_frame)
+                    
+                    frame_count += 1
+                except (ValueError, struct.error) as error:
+                    print(f"CSI frame parsing error: {error}", flush=True)
+                    continue
+            except Exception:
+                break
+    
+    def _broadcast_aligned_group(self, aligned_group, reference_frame):
+        """Convert aligned frame group to JSON and broadcast to WebSocket clients."""
+        try:
+            payload = json.dumps({
+                "type": "aligned_csi_group",
+                "sync_seq": aligned_group.get("sync_seq"),
+                "frame_count": len(aligned_group["frames"]),
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }, separators=(",", ":"), allow_nan=False)
+            self.server.ws_manager.broadcast("aligned_csi", payload)
+        except Exception as error:
+            print(f"Error broadcasting aligned group: {error}", flush=True)
+
     def _send_json(self, status, payload):
         body = json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
         self.send_response(status)
@@ -2344,6 +2551,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
         
         if path == "/ws/telemetry":
             self._handle_websocket_upgrade()
+            return
+        
+        if path == "/ws/csi-ingest":
+            self._handle_binary_websocket_upgrade()
             return
         
         if path in ("/", "/index.html") or path in STATIC_ASSETS:
@@ -2651,6 +2862,28 @@ class DashboardHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if path == "/api/spatial/room-config":
+            if self.server.require_tls_for_ingest and not self.server.tls_enabled:
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"error": "Spatial configuration requires HTTPS"},
+                )
+                return
+            room_config = self.server.frame_store.get_room_config()
+            self._send_json(HTTPStatus.OK, {"room_config": room_config})
+            return
+
+        if path == "/api/spatial/node-geometry":
+            if self.server.require_tls_for_ingest and not self.server.tls_enabled:
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"error": "Spatial configuration requires HTTPS"},
+                )
+                return
+            node_geometry_list = self.server.frame_store.get_node_geometry()
+            self._send_json(HTTPStatus.OK, {"nodes": node_geometry_list or []})
+            return
+
         if path == "/api/health":
             snapshot = self.server.frame_store.snapshot()
             self._send_json(
@@ -2803,6 +3036,65 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 )
                 return
             self._send_json(HTTPStatus.OK, {"saved": bool(alias.strip())})
+            return
+
+        if path == "/api/spatial/room-config":
+            if not self.server.tls_enabled or not self._is_same_origin_request():
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"error": "Spatial configuration updates require same-origin HTTPS"},
+                )
+                return
+            payload = self._read_json_body(4096)
+            if payload is None:
+                return
+            width_m = payload.get("width_m")
+            depth_m = payload.get("depth_m")
+            height_m = payload.get("height_m")
+            if not all(isinstance(v, (int, float)) and v > 0 for v in [width_m, depth_m, height_m]):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "width_m, depth_m, height_m must be positive numbers"},
+                )
+                return
+            try:
+                config = self.server.frame_store.set_room_config(width_m, depth_m, height_m)
+                self._send_json(HTTPStatus.OK, {"room_config": config})
+            except (ValueError, RuntimeError) as error:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+            return
+
+        if path == "/api/spatial/node-geometry":
+            if not self.server.tls_enabled or not self._is_same_origin_request():
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"error": "Spatial configuration updates require same-origin HTTPS"},
+                )
+                return
+            payload = self._read_json_body(4096)
+            if payload is None:
+                return
+            node_id = payload.get("node_id")
+            x_m = payload.get("x_m")
+            y_m = payload.get("y_m")
+            z_m = payload.get("z_m")
+            if not isinstance(node_id, str) or not NODE_ID_PATTERN.fullmatch(node_id):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "node_id must be valid"},
+                )
+                return
+            if not all(isinstance(v, (int, float)) for v in [x_m, y_m, z_m]):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "x_m, y_m, z_m must be numbers"},
+                )
+                return
+            try:
+                geom = self.server.frame_store.set_node_geometry(node_id, x_m, y_m, z_m)
+                self._send_json(HTTPStatus.OK, {"node_geometry": geom})
+            except (ValueError, RuntimeError) as error:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
             return
 
         if path == "/api/node-requests":
@@ -3044,6 +3336,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 node_id,
             )
         )
+        for frame in frames:
+            for aligned_group in self.server.frame_alignment_buffer.add_frame(frame):
+                self._broadcast_aligned_group(aligned_group, None)
         self._send_json(
             HTTPStatus.ACCEPTED,
             {

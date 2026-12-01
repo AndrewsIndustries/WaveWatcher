@@ -22,6 +22,10 @@
 #define CSI_BATCH_SIZE 8
 #endif
 
+#ifndef CSI_RING_BUFFER_SIZE
+#define CSI_RING_BUFFER_SIZE 256
+#endif
+
 #ifndef HUB_NODE_TOKEN
 #define HUB_NODE_TOKEN ""
 #endif
@@ -39,6 +43,8 @@ static const char *TAG = "CSI_RADAR";
 
 typedef struct {
     int64_t timestamp_us;
+    uint32_t sequence_number;
+    uint32_t sync_seq;
     uint8_t tx_mac[6];
     int8_t rssi;
     int8_t noise_floor;
@@ -47,14 +53,31 @@ typedef struct {
 } csi_frame_t;
 
 typedef struct {
+    int64_t timestamp_us;
+    uint8_t tx_mac[6];
+    int8_t rssi;
+    int8_t noise_floor;
+    int8_t iq[CSI_SUBCARRIER_BINS * 2];
+} csi_capture_t;
+
+typedef struct {
+    csi_capture_t frames[CSI_RING_BUFFER_SIZE];
+    volatile uint32_t write_index;
+    volatile uint32_t read_index;
+    portMUX_TYPE spinlock;
+} csi_ring_buffer_t;
+
+typedef struct {
     uint8_t source_mac[6];
     uint16_t length;
     uint8_t packet[HUB_ESPNOW_MAX_PACKET_LENGTH];
 } espnow_message_t;
 
-static QueueHandle_t s_csi_queue = NULL;
 static QueueHandle_t s_espnow_queue = NULL;
 static float s_prev_amps[CSI_SUBCARRIER_BINS] = {0};
+static csi_ring_buffer_t s_csi_ring;
+static volatile uint32_t s_sequence_number;
+static volatile uint32_t s_sync_sequence;
 static volatile uint32_t s_callbacks;
 static volatile uint32_t s_queue_drops;
 static volatile uint32_t s_rate_limited;
@@ -72,6 +95,33 @@ static inline void IRAM_ATTR increment_counter(volatile uint32_t *counter)
 static uint32_t read_counter(volatile uint32_t *counter)
 {
     return __atomic_load_n(counter, __ATOMIC_RELAXED);
+}
+
+uint32_t csi_radar_sync_sequence(void)
+{
+    return __atomic_load_n(&s_sync_sequence, __ATOMIC_RELAXED);
+}
+
+bool csi_radar_handle_sync_beacon(
+    const uint8_t *packet,
+    size_t packet_length)
+{
+    if (!packet || packet_length != sizeof(hub_sync_beacon_t)) {
+        return false;
+    }
+
+    hub_sync_beacon_t beacon;
+    memcpy(&beacon, packet, sizeof(beacon));
+    if (memcmp(beacon.magic, HUB_SYNC_BEACON_MAGIC,
+               sizeof(beacon.magic)) != 0) {
+        return false;
+    }
+    if (beacon.sync_seq == 0) {
+        return true;
+    }
+    __atomic_store_n(
+        &s_sync_sequence, beacon.sync_seq, __ATOMIC_RELAXED);
+    return true;
 }
 
 bool csi_radar_enqueue_espnow_packet(
@@ -195,11 +245,14 @@ static bool encode_batch(
         if (!append_json(
                 buffer, capacity, &offset,
                 "%s{\"rx_node_id\":\"%s\",\"tx_mac\":\"%02X:%02X:%02X:%02X:%02X:%02X\","
+                "\"sequence_number\":%lu,\"sync_seq\":%lu,"
                 "\"timestamp_us\":%lld,\"rssi\":%d,\"noise_floor\":%d,\"variance\":%.3f,\"subcarriers\":[",
                 frame_index ? "," : "",
                 HUB_NODE_ID,
                 frame->tx_mac[0], frame->tx_mac[1], frame->tx_mac[2],
                 frame->tx_mac[3], frame->tx_mac[4], frame->tx_mac[5],
+                (unsigned long)frame->sequence_number,
+                (unsigned long)frame->sync_seq,
                 (long long)frame->timestamp_us,
                 frame->rssi, frame->noise_floor, frame->variance_score)) {
             return false;
@@ -309,28 +362,67 @@ static void IRAM_ATTR wifi_csi_rx_cb(void *ctx, wifi_csi_info_t *info)
     }
     increment_counter(&s_callbacks);
 
-    csi_frame_t frame = {0};
-    frame.timestamp_us = esp_timer_get_time();
-    memcpy(frame.tx_mac, info->mac, 6);
-    frame.rssi = info->rx_ctrl.rssi;
-    frame.noise_floor = info->rx_ctrl.noise_floor;
-
-    float diff_sum = 0.0f;
-    const int8_t *iq = (const int8_t *)info->buf;
-    for (int i = 0; i < CSI_SUBCARRIER_BINS; i++) {
-        float imag = (float)iq[2 * i];
-        float real = (float)iq[2 * i + 1];
-        float mag = sqrtf(real * real + imag * imag);
-        frame.amplitudes[i] = mag;
-        float delta = fabsf(mag - s_prev_amps[i]);
-        diff_sum += delta;
-        s_prev_amps[i] = (s_prev_amps[i] * 0.85f) + (mag * 0.15f);
-    }
-
-    frame.variance_score = diff_sum / (float)CSI_SUBCARRIER_BINS;
-    if (xQueueSendFromISR(s_csi_queue, &frame, NULL) != pdTRUE) {
+    csi_ring_buffer_t *ring = &s_csi_ring;
+    portENTER_CRITICAL_ISR(&ring->spinlock);
+    uint32_t next_index =
+        (ring->write_index + 1U) % CSI_RING_BUFFER_SIZE;
+    if (next_index == ring->read_index) {
+        ring->read_index =
+            (ring->read_index + 1U) % CSI_RING_BUFFER_SIZE;
         increment_counter(&s_queue_drops);
     }
+
+    csi_capture_t *capture = &ring->frames[ring->write_index];
+    capture->timestamp_us = esp_timer_get_time();
+    memcpy(capture->tx_mac, info->mac, 6);
+    capture->rssi = info->rx_ctrl.rssi;
+    capture->noise_floor = info->rx_ctrl.noise_floor;
+    memcpy(capture->iq, info->buf, CSI_SUBCARRIER_BINS * 2);
+    ring->write_index = next_index;
+    portEXIT_CRITICAL_ISR(&ring->spinlock);
+}
+
+static bool pop_csi_capture(csi_capture_t *capture)
+{
+    csi_ring_buffer_t *ring = &s_csi_ring;
+    portENTER_CRITICAL(&ring->spinlock);
+    if (ring->read_index == ring->write_index) {
+        portEXIT_CRITICAL(&ring->spinlock);
+        return false;
+    }
+
+    memcpy(capture, &ring->frames[ring->read_index], sizeof(*capture));
+    ring->read_index =
+        (ring->read_index + 1U) % CSI_RING_BUFFER_SIZE;
+    portEXIT_CRITICAL(&ring->spinlock);
+    return true;
+}
+
+static csi_frame_t process_csi_capture(const csi_capture_t *capture)
+{
+    csi_frame_t frame = {0};
+    frame.timestamp_us = capture->timestamp_us;
+    frame.sequence_number =
+        __atomic_add_fetch(&s_sequence_number, 1U, __ATOMIC_RELAXED);
+    frame.sync_seq = csi_radar_sync_sequence();
+    memcpy(frame.tx_mac, capture->tx_mac, sizeof(frame.tx_mac));
+    frame.rssi = capture->rssi;
+    frame.noise_floor = capture->noise_floor;
+
+    float diff_sum = 0.0f;
+    for (int i = 0; i < CSI_SUBCARRIER_BINS; ++i) {
+        float imag = (float)capture->iq[2 * i];
+        float real = (float)capture->iq[2 * i + 1];
+        float magnitude = sqrtf(real * real + imag * imag);
+        frame.amplitudes[i] = magnitude;
+        float delta = fabsf(magnitude - s_prev_amps[i]);
+        diff_sum += delta;
+        s_prev_amps[i] =
+            (s_prev_amps[i] * 0.85f) + (magnitude * 0.15f);
+    }
+    frame.variance_score =
+        diff_sum / (float)CSI_SUBCARRIER_BINS;
+    return frame;
 }
 
 static void csi_tx_task(void *arg)
@@ -348,8 +440,10 @@ static void csi_tx_task(void *arg)
             TAG,
             "Telemetry disabled: configure an HTTPS ingest URL, a 32+ character node token, and the dashboard CA certificate");
         while (1) {
-            csi_frame_t discarded;
-            xQueueReceive(s_csi_queue, &discarded, portMAX_DELAY);
+            csi_capture_t discarded;
+            if (!pop_csi_capture(&discarded)) {
+                vTaskDelay(pdMS_TO_TICKS(10));
+            }
         }
     }
 
@@ -372,42 +466,35 @@ static void csi_tx_task(void *arg)
     esp_http_client_set_header(client, "Content-Type", "application/json");
     esp_http_client_set_header(client, "Authorization", authorization);
 
-    TickType_t min_interval = pdMS_TO_TICKS(1000 / CSI_SAMPLE_HZ);
-    TickType_t last_sent = 0;
-
     while (1) {
         size_t frame_count = 0;
         size_t sensor_count = 0;
-        csi_frame_t first_frame;
-        if (xQueueReceive(
-                s_csi_queue, &first_frame, pdMS_TO_TICKS(100)) == pdTRUE) {
-            TickType_t now = xTaskGetTickCount();
-            if ((now - last_sent) < min_interval) {
-                increment_counter(&s_rate_limited);
-            } else {
-                last_sent = now;
-                frames[frame_count++] = first_frame;
-            }
+        csi_capture_t capture;
+        while (frame_count < CSI_BATCH_SIZE &&
+               pop_csi_capture(&capture)) {
+            frames[frame_count++] = process_csi_capture(&capture);
         }
-
-        while (frame_count < CSI_BATCH_SIZE) {
-            csi_frame_t frame;
-            if (xQueueReceive(
-                    s_csi_queue, &frame, pdMS_TO_TICKS(40)) != pdTRUE) {
-                break;
+        if (frame_count == 0) {
+            sensor_count = 0;
+            while (sensor_count < HUB_ESPNOW_BATCH_SIZE &&
+                   xQueueReceive(
+                       s_espnow_queue,
+                       &sensor_messages[sensor_count],
+                       0) == pdTRUE) {
+                ++sensor_count;
             }
-            TickType_t now = xTaskGetTickCount();
-            if ((now - last_sent) < min_interval) {
-                increment_counter(&s_rate_limited);
+            if (sensor_count == 0) {
+                vTaskDelay(pdMS_TO_TICKS(10));
                 continue;
             }
-            last_sent = now;
-            frames[frame_count++] = frame;
-        }
-        while (sensor_count < HUB_ESPNOW_BATCH_SIZE &&
-               xQueueReceive(
-                   s_espnow_queue, &sensor_messages[sensor_count], 0) == pdTRUE) {
-            ++sensor_count;
+        } else {
+            while (sensor_count < HUB_ESPNOW_BATCH_SIZE &&
+                   xQueueReceive(
+                       s_espnow_queue,
+                       &sensor_messages[sensor_count],
+                       0) == pdTRUE) {
+                ++sensor_count;
+            }
         }
         if (frame_count == 0 && sensor_count == 0) continue;
 
@@ -447,11 +534,10 @@ static void csi_tx_task(void *arg)
 void csi_radar_init(void)
 {
     s_boot_id = esp_random();
-    s_csi_queue = xQueueCreate(32, sizeof(csi_frame_t));
-    if (!s_csi_queue) {
-        ESP_LOGE(TAG, "Could not allocate CSI frame queue");
-        ESP_ERROR_CHECK(ESP_ERR_NO_MEM);
-    }
+    memset(&s_csi_ring, 0, sizeof(s_csi_ring));
+    portMUX_INITIALIZE(&s_csi_ring.spinlock);
+    s_sequence_number = 0;
+    s_sync_sequence = 0;
     s_espnow_queue = xQueueCreate(
         HUB_ESPNOW_SENSOR_QUEUE_LENGTH, sizeof(espnow_message_t));
     if (!s_espnow_queue) {
