@@ -450,7 +450,7 @@ static void csi_tx_task(void *arg)
     esp_http_client_config_t config = {
         .url = HOST_CSI_INGEST_URL,
         .method = HTTP_METHOD_POST,
-        .timeout_ms = 1500,
+        .timeout_ms = 10000,
         .cert_pem = HUB_INGEST_ROOT_CA_PEM,
         .keep_alive_enable = true,
     };
@@ -524,8 +524,15 @@ static void csi_tx_task(void *arg)
             ESP_LOGW(TAG, "Telemetry batch attempt %d failed: %s, HTTP %d",
                      attempt + 1, esp_err_to_name(result),
                      esp_http_client_get_status_code(client));
+            esp_err_t close_result = esp_http_client_close(client);
+            if (close_result != ESP_OK) {
+                ESP_LOGW(TAG, "Could not close telemetry connection: %s",
+                         esp_err_to_name(close_result));
+            }
             if (attempt < 2) {
                 vTaskDelay(pdMS_TO_TICKS(100U << attempt));
+            } else {
+                vTaskDelay(pdMS_TO_TICKS(1000));
             }
         }
     }

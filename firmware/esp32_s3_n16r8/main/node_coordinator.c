@@ -49,6 +49,7 @@ static void sync_beacon_broadcast_task(void *arg)
 static void node_health_watchdog_task(void *arg)
 {
     (void)arg;
+    bool was_beacon_missing = false;
     while (1) {
         if (strcmp(HUB_NODE_ID, "wavewatcherhub-node-3") == 0) {
             wifi_ap_record_t ap_info = {0};
@@ -64,15 +65,16 @@ static void node_health_watchdog_task(void *arg)
                 last_beacon == 0 ||
                 (now - last_beacon) > (5LL * 1000LL * 1000LL);
 
-            if (weak_wifi || beacon_missing) {
+            if (beacon_missing != was_beacon_missing) {
+                ESP_LOGW(TAG, "Node-3 sync beacon %s",
+                         beacon_missing ? "missing" : "restored");
+                was_beacon_missing = beacon_missing;
+            }
+            if (weak_wifi) {
                 ESP_LOGW(
                     TAG,
-                    "Node-3 watchdog reconnect: weak_wifi=%d beacon_missing=%d",
-                    weak_wifi,
-                    beacon_missing);
+                    "Node-3 watchdog reconnect: weak Wi-Fi");
                 esp_wifi_disconnect();
-                vTaskDelay(pdMS_TO_TICKS(1000));
-                esp_wifi_connect();
             }
         }
         vTaskDelay(pdMS_TO_TICKS(5000));

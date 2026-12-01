@@ -26,6 +26,7 @@
 #define NODE_OTA_HTTP_TIMEOUT_MS 10000
 #define NODE_OTA_MANIFEST_SIZE 2048
 #define NODE_OTA_DOWNLOAD_CHUNK_SIZE 4096
+#define NODE_OTA_TASK_STACK_SIZE 16384
 #define NODE_OTA_SHA256_SIZE 32
 #define NODE_OTA_SHA256_HEX_SIZE (NODE_OTA_SHA256_SIZE * 2)
 #define NODE_OTA_HTTP_STATUS_OK 200
@@ -345,7 +346,7 @@ static bool download_firmware(const ota_manifest_t *manifest)
         return false;
     }
 
-    uint8_t buffer[NODE_OTA_DOWNLOAD_CHUNK_SIZE];
+    static uint8_t buffer[NODE_OTA_DOWNLOAD_CHUNK_SIZE];
     size_t received = 0;
     bool success = true;
     while (received < manifest->image_size) {
@@ -426,6 +427,8 @@ static void ota_task(void *arg)
         if (fetch_manifest(&manifest)) {
             ESP_LOGI(TAG, "Downloading firmware release %s", manifest.version);
             download_firmware(&manifest);
+            ESP_LOGI(TAG, "OTA task minimum free stack: %u bytes",
+                     (unsigned)uxTaskGetStackHighWaterMark(NULL));
         }
         vTaskDelay(pdMS_TO_TICKS(NODE_OTA_POLL_INTERVAL_MS));
     }
@@ -445,7 +448,8 @@ void node_ota_start(void)
         return;
     }
 
-    BaseType_t result = xTaskCreate(ota_task, "node_ota", 8192, NULL, 3, NULL);
+    BaseType_t result = xTaskCreate(
+        ota_task, "node_ota", NODE_OTA_TASK_STACK_SIZE, NULL, 3, NULL);
     if (result != pdPASS) {
         ESP_LOGE(TAG, "Could not create OTA task");
     }
