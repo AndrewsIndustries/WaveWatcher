@@ -7,6 +7,7 @@ idf_component_register(
         "wifi_bridge.c"
         "node_coordinator.c"
         "network_calibration.c"
+        "node_https.c"
         "node_ota.c"
         "setup_portal.c"
     INCLUDE_DIRS "."

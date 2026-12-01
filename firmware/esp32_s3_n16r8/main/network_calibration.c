@@ -12,6 +12,7 @@
 #include "freertos/task.h"
 #include "hub_config.h"
 #include "hub_espnow_protocol.h"
+#include "node_https.h"
 #include "network_calibration.h"
 #include "psa/crypto.h"
 
@@ -269,7 +270,9 @@ static esp_err_t perform_http_request(
         esp_http_client_set_post_field(client, body, (int)strlen(body));
     }
 
+    node_https_lock();
     esp_err_t result = esp_http_client_perform(client);
+    node_https_unlock();
     if (result == ESP_OK && status_code) {
         *status_code = esp_http_client_get_status_code(client);
     }

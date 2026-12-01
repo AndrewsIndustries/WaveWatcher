@@ -12,6 +12,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "hub_config.h"
+#include "node_https.h"
 #include "psa/crypto.h"
 
 #ifndef HUB_NODE_TOKEN
@@ -203,7 +204,9 @@ static bool fetch_manifest(ota_manifest_t *manifest)
         return false;
     }
 
+    node_https_lock();
     esp_err_t result = esp_http_client_perform(client);
+    node_https_unlock();
     int status_code = esp_http_client_get_status_code(client);
     esp_http_client_cleanup(client);
     if (result != ESP_OK || response.overflow) {
@@ -305,8 +308,10 @@ static bool download_firmware(const ota_manifest_t *manifest)
     };
     esp_http_client_handle_t client = esp_http_client_init(&config);
     if (!client) return false;
+    node_https_lock();
     if (!set_node_authorization(client) ||
         esp_http_client_open(client, 0) != ESP_OK) {
+        node_https_unlock();
         esp_http_client_cleanup(client);
         ESP_LOGW(TAG, "Could not open authenticated firmware connection");
         return false;
@@ -321,6 +326,7 @@ static bool download_firmware(const ota_manifest_t *manifest)
                  status_code, content_length);
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
+        node_https_unlock();
         return false;
     }
 
@@ -333,6 +339,7 @@ static bool download_firmware(const ota_manifest_t *manifest)
         ESP_LOGE(TAG, "Could not begin OTA: %s", esp_err_to_name(result));
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
+        node_https_unlock();
         return false;
     }
 
@@ -343,6 +350,7 @@ static bool download_firmware(const ota_manifest_t *manifest)
         esp_ota_abort(ota_handle);
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
+        node_https_unlock();
         return false;
     }
 
@@ -386,6 +394,7 @@ static bool download_firmware(const ota_manifest_t *manifest)
         esp_ota_abort(ota_handle);
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
+        node_https_unlock();
         return false;
     }
     psa_hash_abort(&hash_operation);
@@ -395,6 +404,7 @@ static bool download_firmware(const ota_manifest_t *manifest)
         ESP_LOGE(TAG, "OTA image validation failed: %s", esp_err_to_name(result));
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
+        node_https_unlock();
         return false;
     }
     esp_app_desc_t downloaded_description = {0};
@@ -404,11 +414,13 @@ static bool download_firmware(const ota_manifest_t *manifest)
         ESP_LOGE(TAG, "Embedded firmware version does not match the manifest");
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
+        node_https_unlock();
         return false;
     }
     result = esp_ota_set_boot_partition(partition);
     esp_http_client_close(client);
     esp_http_client_cleanup(client);
+    node_https_unlock();
     if (result != ESP_OK) {
         ESP_LOGE(TAG, "Could not select OTA image: %s", esp_err_to_name(result));
         return false;

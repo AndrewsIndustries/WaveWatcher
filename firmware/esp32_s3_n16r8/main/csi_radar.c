@@ -17,6 +17,7 @@
 #include "hub_discovery.h"
 #include "hub_espnow_protocol.h"
 #include "csi_radar.h"
+#include "node_https.h"
 
 #ifndef CSI_BATCH_SIZE
 #define CSI_BATCH_SIZE 8
@@ -513,7 +514,9 @@ static void csi_tx_task(void *arg)
             }
 
             esp_http_client_set_post_field(client, json_buf, (int)json_length);
+            node_https_lock();
             esp_err_t result = esp_http_client_perform(client);
+            node_https_unlock();
             if (result == ESP_OK &&
                 esp_http_client_get_status_code(client) == 202) {
                 __atomic_add_fetch(
