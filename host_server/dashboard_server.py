@@ -50,8 +50,8 @@ NETWORK_CALIBRATION_RESULT_GRACE_SECONDS = 60
 MAX_NETWORK_CALIBRATION_PARTICIPANTS = 16
 MAX_NETWORK_CALIBRATION_PROBES = 10000
 MIN_NETWORK_CALIBRATION_FRAMES = 8
-PER_NODE_RATE_LIMIT_FRAMES_PER_SECOND = 50
-PER_NODE_RATE_LIMIT_BURST_SIZE = 16
+PER_NODE_RATE_LIMIT_FRAMES_PER_SECOND = 100
+PER_NODE_RATE_LIMIT_BURST_SIZE = 64
 DASHBOARD_PATH = Path(__file__).with_name("dashboard.html")
 STATIC_ASSETS = {
     "/dashboard.css": (Path(__file__).with_name("dashboard.css"), "text/css; charset=utf-8"),
@@ -2062,7 +2062,10 @@ class DashboardServer(ThreadingHTTPServer):
                         "probes_sent": probes_sent if from_node in results else None,
                         "probes_received": probes_received,
                         "probe_delivery_percent": (
-                            round(100 * probes_received / probes_sent, 1)
+                            round(
+                                min(100.0, 100 * probes_received / probes_sent),
+                                1,
+                            )
                             if probes_sent and probes_received is not None
                             else None
                         ),

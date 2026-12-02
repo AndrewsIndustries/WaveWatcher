@@ -310,6 +310,7 @@ static void reset_measurements(const calibration_session_t *session)
     portENTER_CRITICAL(&s_stats_lock);
     memset(s_peer_stats, 0, sizeof(s_peer_stats));
     s_probes_sent = 0;
+    s_sequence = 0;
     memset(s_sent_probes, 0, sizeof(s_sent_probes));
     s_sent_probe_cursor = 0;
     for (uint8_t index = 0; index < session->participant_count; ++index) {
