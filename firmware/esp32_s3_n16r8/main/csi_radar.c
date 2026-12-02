@@ -12,7 +12,9 @@
 #include "esp_timer.h"
 #include "esp_log.h"
 #include "esp_system.h"
+#include "esp_heap_caps.h"
 #include "esp_http_client.h"
+#include "esp_app_desc.h"
 #include "hub_config.h"
 #include "hub_discovery.h"
 #include "hub_espnow_protocol.h"
@@ -234,6 +236,8 @@ static bool encode_batch(
     size_t sensor_count)
 {
     size_t offset = 0;
+    const esp_app_desc_t *app_desc = esp_app_get_description();
+    const char *firmware_version = app_desc ? app_desc->version : "unknown";
     if (!append_json(
             buffer, capacity, &offset,
             "{\"gateway_node_id\":\"%s\",\"frames\":[",
@@ -272,18 +276,23 @@ static bool encode_batch(
     if (!append_json(
             buffer, capacity, &offset,
             "],\"capture_stats\":{\"boot_id\":\"%08lX\","
+            "\"firmware_version\":\"%s\","
             "\"callbacks\":%lu,\"queue_drops\":%lu,\"rate_limited\":%lu,"
             "\"http_attempts\":%lu,\"http_failures\":%lu,"
-            "\"http_accepted_frames\":%lu,\"espnow_queue_drops\":%lu},"
+            "\"http_accepted_frames\":%lu,\"espnow_queue_drops\":%lu,"
+            "\"free_heap\":%lu,\"free_internal_heap\":%lu},"
             "\"discovery\":{\"ble_devices\":[",
             (unsigned long)s_boot_id,
+            firmware_version,
             (unsigned long)read_counter(&s_callbacks),
             (unsigned long)read_counter(&s_queue_drops),
             (unsigned long)read_counter(&s_rate_limited),
             (unsigned long)read_counter(&s_http_attempts),
             (unsigned long)read_counter(&s_http_failures),
             (unsigned long)read_counter(&s_http_accepted_frames),
-            (unsigned long)read_counter(&s_espnow_queue_drops))) {
+            (unsigned long)read_counter(&s_espnow_queue_drops),
+            (unsigned long)esp_get_free_heap_size(),
+            (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL)))) {
         return false;
     }
 

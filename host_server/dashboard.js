@@ -46,6 +46,8 @@ const networkCalibrationBadge = document.querySelector("#network-calibration-bad
 const networkCalibrationStatus = document.querySelector("#network-calibration-status");
 const networkCalibrationLinksBody = document.querySelector("#network-calibration-links-body");
 const hideRandomizedMacs = document.querySelector("#hide-randomized-macs");
+const bleRssiThreshold = document.querySelector("#ble-rssi-threshold");
+const bleRssiThresholdValue = document.querySelector("#ble-rssi-threshold-value");
 const BASELINE_STORAGE_KEY = "wavewatcherhub-empty-room-baseline-v1";
 const MAC_ALIASES_STORAGE_KEY = "wavewatcherhub-mac-aliases-v1";
 const HIDE_RANDOMIZED_MACS_KEY = "wavewatcherhub-hide-randomized-macs-v1";
@@ -1004,7 +1006,7 @@ function renderCaptureStats(stats) {
       "This receiver firmware has not reported capture counters; no values are estimated.";
     const row = body.insertRow();
     addCell(row, "Waiting for measured receiver counters", "empty");
-    row.firstChild.colSpan = 6;
+    row.firstChild.colSpan = 9;
     return;
   }
   note.textContent = "Counters are cumulative for the receiver's current boot.";
@@ -1012,12 +1014,26 @@ function renderCaptureStats(stats) {
     Number.isInteger(value) ? value.toLocaleString() : "Not reported";
   stats.forEach((item) => {
     const row = body.insertRow();
-    addCell(row, item.node_id);
+    addCell(row,
+      item.firmware_version
+        ? `${item.node_id}<br><span class="muted">${item.firmware_version}</span>`
+        : item.node_id
+    );
     addCell(row, displayCounter(item.callbacks));
     addCell(row, displayCounter(item.queue_drops));
     addCell(row, displayCounter(item.rate_limited));
     addCell(row, displayCounter(item.http_failures));
     addCell(row, displayCounter(item.espnow_queue_drops));
+    addCell(row,
+      item.free_heap == null
+        ? "Not reported"
+        : `${Math.round(item.free_heap / 1024).toLocaleString()} KiB`
+    );
+    addCell(row,
+      item.free_internal_heap == null
+        ? "Not reported"
+        : `${Math.round(item.free_internal_heap / 1024).toLocaleString()} KiB`
+    );
     addCell(row, item.server_accepted.toLocaleString());
   });
 }
@@ -1065,6 +1081,22 @@ function renderDiscoveredDevices(devices, bodySelector, countSelector, emptyMess
   const isBleDevices = bodySelector.includes("ble");
   
   if (isBleDevices) {
+    const threshold = Number.isFinite(Number(bleRssiThreshold?.value))
+      ? Number(bleRssiThreshold.value)
+      : -85;
+    devices = devices.filter((device) =>
+      typeof device.rssi !== "number" || device.rssi >= threshold
+    );
+    if (hideRandomizedMacs.checked) {
+      devices = devices.filter((device) => !isRandomizedMac(device.address));
+    }
+    if (!devices.length) {
+      count.textContent = "0 reported";
+      const row = body.insertRow();
+      addCell(row, "No BLE devices meet the RSSI/filter settings", "empty");
+      row.firstChild.colSpan = 3;
+      return;
+    }
     const grouped = new Map();
     devices.forEach((device) => {
       const key = (device.name || device.address).toUpperCase();
@@ -2035,6 +2067,29 @@ hideRandomizedMacs.addEventListener("change", () => {
   localStorage.setItem(HIDE_RANDOMIZED_MACS_KEY, String(hideRandomizedMacs.checked));
   if (lastState) renderSources(lastState.observed_sources || []);
 });
+
+if (bleRssiThreshold && bleRssiThresholdValue) {
+  const savedBleThreshold = Number(localStorage.getItem("wavewatcherhub-ble-rssi-threshold"));
+  if (Number.isFinite(savedBleThreshold) && savedBleThreshold >= -100 && savedBleThreshold <= -40) {
+    bleRssiThreshold.value = String(savedBleThreshold);
+  }
+  bleRssiThresholdValue.textContent = `${bleRssiThreshold.value} dBm`;
+  bleRssiThreshold.addEventListener("input", () => {
+    bleRssiThresholdValue.textContent = `${bleRssiThreshold.value} dBm`;
+    localStorage.setItem(
+      "wavewatcherhub-ble-rssi-threshold",
+      bleRssiThreshold.value,
+    );
+    if (lastState) {
+      renderDiscoveredDevices(
+        lastState.ble_devices || [],
+        "#ble-devices-body",
+        "#ble-device-count",
+        "No BLE scan results reported",
+      );
+    }
+  });
+}
 
 calibrateButton.addEventListener("click", startCalibration);
 networkCalibrationButton.addEventListener("click", startNetworkCalibration);

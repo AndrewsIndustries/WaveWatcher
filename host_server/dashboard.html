@@ -362,11 +362,12 @@
               <tr>
                 <th>Receiver</th><th>Callbacks</th><th>Queue drops</th>
                 <th>Rate-limited</th><th>HTTP failures</th>
-                <th>ESP-NOW drops</th><th>Host accepted</th>
+                <th>ESP-NOW drops</th><th>Free heap</th>
+                <th>Internal heap</th><th>Host accepted</th>
               </tr>
             </thead>
             <tbody id="capture-stats-body">
-              <tr><td colspan="7" class="empty">No receiver counters reported</td></tr>
+              <tr><td colspan="9" class="empty">No receiver counters reported</td></tr>
             </tbody>
           </table>
         </div>
@@ -560,6 +561,11 @@
           </div>
           <span id="ble-device-count" class="muted">No reports</span>
         </div>
+        <label class="control-field" for="ble-rssi-threshold">
+          BLE RSSI threshold (dBm)
+          <input id="ble-rssi-threshold" type="range" min="-100" max="-40" step="1" value="-85">
+          <output id="ble-rssi-threshold-value">-85 dBm</output>
+        </label>
         <div class="table-wrap">
           <table>
             <thead>

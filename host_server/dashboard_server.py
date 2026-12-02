@@ -45,6 +45,11 @@ BASELINE_MIN_FRAMES = 8
 BASELINE_WINDOW_FRAMES = 30
 LIVE_WINDOW_SECONDS = 5.0
 ONLINE_TIMEOUT_SECONDS = 5.0
+SQLITE_BATCH_INTERVAL_SECONDS = 0.150
+SQLITE_BATCH_MAX_FRAMES = 64
+MOTION_CONSENSUS_FRAMES = 5
+MOTION_CONSENSUS_REQUIRED = 3
+MOTION_COOLDOWN_SECONDS = 2.0
 NETWORK_CALIBRATION_SECONDS = 30
 NETWORK_CALIBRATION_RESULT_GRACE_SECONDS = 60
 MAX_NETWORK_CALIBRATION_PARTICIPANTS = 16
@@ -88,6 +93,8 @@ CAPTURE_COUNTERS = (
     "http_failures",
     "http_accepted_frames",
     "espnow_queue_drops",
+    "free_heap",
+    "free_internal_heap",
 )
 SENSOR_TYPES = {
     1: "temperature",
@@ -203,12 +210,19 @@ def validate_frame(payload):
         not isinstance(subcarriers, list)
         or not subcarriers
         or len(subcarriers) > MAX_SUBCARRIERS
-        or any(
-            not _finite_number(value) or value < 0 or value > 10000
-            for value in subcarriers
-        )
+        or any(not _finite_number(value) for value in subcarriers)
     ):
         raise ValueError("subcarriers is invalid")
+
+    sanitized_subcarriers = []
+    median_value = statistics.median(subcarriers)
+    for value in subcarriers:
+        if not math.isfinite(value) or value < 0:
+            sanitized_subcarriers.append(median_value)
+        elif value > 10000:
+            sanitized_subcarriers.append(median_value)
+        else:
+            sanitized_subcarriers.append(float(value))
 
     frame = {
         "rx_node_id": node_id,
@@ -219,7 +233,7 @@ def validate_frame(payload):
         "rssi": rssi,
         "noise_floor": noise_floor,
         "variance": float(variance),
-        "subcarriers": [float(value) for value in subcarriers],
+        "subcarriers": sanitized_subcarriers,
     }
     if isinstance(tx_name, str) and tx_name.strip():
         frame["tx_name"] = tx_name.strip()
@@ -234,7 +248,7 @@ def validate_capture_stats(payload):
     stats = {}
     for key in CAPTURE_COUNTERS:
         value = payload.get(key)
-        if key == "espnow_queue_drops" and value is None:
+        if key in ("espnow_queue_drops", "free_heap", "free_internal_heap") and value is None:
             stats[key] = None
             continue
         if type(value) is not int or value < 0:
@@ -244,6 +258,11 @@ def validate_capture_stats(payload):
     if not isinstance(boot_id, str) or not re.fullmatch(r"[0-9A-Fa-f]{8}", boot_id):
         raise ValueError("capture_stats.boot_id is invalid")
     stats["boot_id"] = boot_id.upper()
+    firmware_version = payload.get("firmware_version")
+    if firmware_version is not None:
+        if not isinstance(firmware_version, str) or not FIRMWARE_VERSION_PATTERN.fullmatch(firmware_version):
+            raise ValueError("capture_stats.firmware_version is invalid")
+        stats["firmware_version"] = firmware_version
     return stats
 
 
@@ -506,21 +525,47 @@ def _cross_node_signal_summary(frames, now=None):
             },
         }
     latest_bucket = max(shared_buckets)
+    persistent_spike_nodes = []
     spike_nodes = []
-    for node_id, buckets in streams.items():
-        if latest_bucket not in buckets:
-            continue
-        ordered_values = [
-            value for bucket, value in sorted(buckets.items())
-            if bucket < latest_bucket
-        ][-30:]
-        if len(ordered_values) < 8:
-            continue
-        center = sum(ordered_values) / len(ordered_values)
-        spread = statistics.pstdev(ordered_values)
-        current = buckets[latest_bucket]
-        if current > center + 3 * spread:
-            spike_nodes.append(node_id)
+    if len(active_nodes) >= 3:
+        for node_id, buckets in streams.items():
+            if latest_bucket not in buckets:
+                continue
+            recent_buckets = sorted(
+                bucket for bucket in buckets if bucket <= latest_bucket
+            )[-MOTION_CONSENSUS_FRAMES:]
+            if len(recent_buckets) < MOTION_CONSENSUS_FRAMES:
+                continue
+            persistent_hits = 0
+            for bucket_index, bucket in enumerate(recent_buckets):
+                preceding = [
+                    buckets[value_bucket]
+                    for value_bucket in recent_buckets[:bucket_index]
+                    if value_bucket in buckets
+                ][-15:]
+                if len(preceding) < 5:
+                    continue
+                center = sum(preceding) / len(preceding)
+                spread = statistics.pstdev(preceding)
+                if buckets[bucket] > center + 3 * max(spread, 0.05):
+                    persistent_hits += 1
+            if persistent_hits >= MOTION_CONSENSUS_REQUIRED:
+                persistent_spike_nodes.append(node_id)
+        spike_nodes = persistent_spike_nodes
+    else:
+        for node_id, buckets in streams.items():
+            if latest_bucket not in buckets:
+                continue
+            ordered_values = [
+                value for bucket, value in sorted(buckets.items())
+                if bucket < latest_bucket
+            ][-30:]
+            if len(ordered_values) < 8:
+                continue
+            center = sum(ordered_values) / len(ordered_values)
+            spread = statistics.pstdev(ordered_values)
+            if buckets[latest_bucket] > center + 3 * spread:
+                spike_nodes.append(node_id)
 
     correlation_matrix = {node_id: {} for node_id in active_nodes}
     for left_index, left_id in enumerate(active_nodes):
@@ -617,11 +662,16 @@ class FrameStore:
         self._database = None
         self._retention_days = retention_days
         self._last_retention_check = 0
+        self._write_pending = False
+        self._write_last_commit_monotonic = time.monotonic()
+        self._pending_write_count = 0
         if database_path:
             database_path = Path(database_path)
             database_path.parent.mkdir(parents=True, exist_ok=True)
             self._database = sqlite3.connect(database_path, check_same_thread=False)
             self._database.execute("PRAGMA journal_mode=WAL")
+            self._database.execute("PRAGMA synchronous=NORMAL")
+            self._database.execute("PRAGMA busy_timeout=5000")
             self._database.execute(
                 "CREATE TABLE IF NOT EXISTS telemetry_frames ("
                 "id INTEGER PRIMARY KEY AUTOINCREMENT, "
@@ -635,6 +685,7 @@ class FrameStore:
                 "http_attempts INTEGER, http_failures INTEGER, "
                 "http_accepted_frames INTEGER, "
                 "espnow_queue_drops INTEGER, "
+                "free_heap INTEGER, free_internal_heap INTEGER, "
                 "server_accepted INTEGER NOT NULL, updated_at TEXT NOT NULL)"
             )
             self._database.execute(
@@ -703,6 +754,16 @@ class FrameStore:
                 self._database.execute(
                     "ALTER TABLE node_capture_stats "
                     "ADD COLUMN espnow_queue_drops INTEGER"
+                )
+            if "free_heap" not in capture_columns:
+                self._database.execute(
+                    "ALTER TABLE node_capture_stats "
+                    "ADD COLUMN free_heap INTEGER"
+                )
+            if "free_internal_heap" not in capture_columns:
+                self._database.execute(
+                    "ALTER TABLE node_capture_stats "
+                    "ADD COLUMN free_internal_heap INTEGER"
                 )
             self._database.commit()
             self._prune_expired_frames()
@@ -790,7 +851,8 @@ class FrameStore:
         rows = self._database.execute(
             "SELECT node_id, boot_id, callbacks, queue_drops, rate_limited, "
             "http_attempts, http_failures, http_accepted_frames, "
-            "espnow_queue_drops, server_accepted, updated_at "
+            "espnow_queue_drops, free_heap, free_internal_heap, "
+            "server_accepted, updated_at "
             "FROM node_capture_stats"
         ).fetchall()
         for row in rows:
@@ -804,8 +866,11 @@ class FrameStore:
                 "http_failures": row[6],
                 "http_accepted_frames": row[7],
                 "espnow_queue_drops": row[8],
-                "server_accepted": row[9],
-                "updated_at": row[10],
+                "free_heap": row[9],
+                "free_internal_heap": row[10],
+                "server_accepted": row[11],
+                "updated_at": row[12],
+                "firmware_version": None,
             }
 
     def _restore_discovery(self):
@@ -949,12 +1014,15 @@ class FrameStore:
                         "node_id": node_id,
                         "boot_id": capture_stats["boot_id"] if capture_stats else "",
                         **{key: None for key in CAPTURE_COUNTERS},
+                        "firmware_version": capture_stats.get("firmware_version") if capture_stats else None,
                         "server_accepted": 0,
                         "updated_at": received_at,
                     },
                 )
                 stats["updated_at"] = received_at
                 if capture_stats:
+                    if capture_stats.get("firmware_version"):
+                        stats["firmware_version"] = capture_stats["firmware_version"]
                     if stats["boot_id"] != capture_stats["boot_id"]:
                         stats["boot_id"] = capture_stats["boot_id"]
                         for key in CAPTURE_COUNTERS:
@@ -972,8 +1040,9 @@ class FrameStore:
                         "INSERT INTO node_capture_stats("
                         "node_id, boot_id, callbacks, queue_drops, rate_limited, "
                         "http_attempts, http_failures, http_accepted_frames, "
-                        "espnow_queue_drops, server_accepted, updated_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                        "espnow_queue_drops, free_heap, free_internal_heap, "
+                        "server_accepted, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                         "ON CONFLICT(node_id) DO UPDATE SET "
                         "boot_id=excluded.boot_id, "
                         "callbacks=excluded.callbacks, queue_drops=excluded.queue_drops, "
@@ -982,6 +1051,8 @@ class FrameStore:
                         "http_failures=excluded.http_failures, "
                         "http_accepted_frames=excluded.http_accepted_frames, "
                         "espnow_queue_drops=excluded.espnow_queue_drops, "
+                        "free_heap=excluded.free_heap, "
+                        "free_internal_heap=excluded.free_internal_heap, "
                         "server_accepted=excluded.server_accepted, "
                         "updated_at=excluded.updated_at",
                         (
@@ -994,6 +1065,8 @@ class FrameStore:
                             stats["http_failures"],
                             stats["http_accepted_frames"],
                             stats["espnow_queue_drops"],
+                            stats["free_heap"],
+                            stats["free_internal_heap"],
                             stats["server_accepted"],
                             received_at,
                         ),
@@ -1021,9 +1094,19 @@ class FrameStore:
                             ),
                         )
             if self._database:
-                self._database.commit()
-                if time.monotonic() - self._last_retention_check >= 3600:
-                    self._prune_expired_frames()
+                    now_monotonic = time.monotonic()
+                    self._pending_write_count += max(1, len(frames))
+                    should_commit = (
+                        self._pending_write_count >= SQLITE_BATCH_MAX_FRAMES
+                        or now_monotonic - self._write_last_commit_monotonic
+                        >= SQLITE_BATCH_INTERVAL_SECONDS
+                    )
+                    if should_commit:
+                        self._database.commit()
+                        self._pending_write_count = 0
+                        self._write_last_commit_monotonic = now_monotonic
+                    if now_monotonic - self._last_retention_check >= 3600:
+                        self._prune_expired_frames()
         return sequences, accepted_sensor_packets, rejected_sensor_packets
 
     def begin_network_calibration_capture(
@@ -1241,6 +1324,9 @@ class FrameStore:
     def close(self):
         with self._lock:
             if self._database:
+                if self._pending_write_count:
+                    self._database.commit()
+                    self._pending_write_count = 0
                 self._database.close()
                 self._database = None
 

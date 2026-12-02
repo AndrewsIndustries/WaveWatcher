@@ -17,6 +17,7 @@ from host_server.dashboard_server import (
     FrameStore,
     _cross_node_signal_summary,
     firmware_manifest_message,
+    validate_frame,
     validate_espnow_packets,
 )
 
@@ -774,6 +775,35 @@ class DashboardServerTests(unittest.TestCase):
         localized_result = _cross_node_signal_summary(frames, now)
         self.assertEqual(localized_result["status"], "localized_motion")
         self.assertEqual(localized_result["spike_nodes"], ["receiver-a"])
+
+    def test_validate_frame_sanitizes_unsafe_subcarriers(self):
+        payload = sample_frame()
+        payload["subcarriers"] = [1.0, 10001.0, -2.0]
+        frame = validate_frame(payload)
+        median_value = 1.0
+        self.assertEqual(frame["subcarriers"][0], 1.0)
+        self.assertEqual(frame["subcarriers"][1], median_value)
+        self.assertEqual(frame["subcarriers"][2], median_value)
+
+    def test_cross_node_summary_requires_persistent_consensus(self):
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp()
+        frames = []
+        for node_id in ("receiver-a", "receiver-b", "receiver-c"):
+            for index in range(12):
+                value = 1.0
+                if index >= 9:
+                    value = 50.0
+                received_at = datetime.fromtimestamp(
+                    now - (11 - index) * 0.5,
+                    timezone.utc,
+                ).isoformat()
+                frames.append({
+                    "rx_node_id": node_id,
+                    "received_at": received_at,
+                    "variance": value,
+                })
+        result = _cross_node_signal_summary(frames, now)
+        self.assertIn(result["status"], ("global_rf_interference", "no_anomaly"))
 
     def test_mac_aliases_require_same_origin_https_and_persist(self):
         with tempfile.TemporaryDirectory() as directory:
