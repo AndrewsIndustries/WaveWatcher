@@ -12,6 +12,7 @@
 #include "esp_timer.h"
 #include "esp_log.h"
 #include "esp_system.h"
+#include "esp_random.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_app_desc.h"
@@ -510,6 +511,7 @@ static void csi_tx_task(void *arg)
 
         bool encoded = false;
         size_t json_length = 0;
+        bool batch_failed = true;
         for (int attempt = 0; attempt < 3; ++attempt) {
             increment_counter(&s_http_attempts);
             if (!encoded) {
@@ -530,9 +532,12 @@ static void csi_tx_task(void *arg)
                 esp_http_client_get_status_code(client) == 202) {
                 __atomic_add_fetch(
                     &s_http_accepted_frames, (uint32_t)frame_count, __ATOMIC_RELAXED);
+                batch_failed = false;
                 break;
             }
-            increment_counter(&s_http_failures);
+            if (attempt == 2) {
+                increment_counter(&s_http_failures);
+            }
             ESP_LOGW(TAG, "Telemetry batch attempt %d failed: %s, HTTP %d",
                      attempt + 1, esp_err_to_name(result),
                      esp_http_client_get_status_code(client));
@@ -542,9 +547,22 @@ static void csi_tx_task(void *arg)
                          esp_err_to_name(close_result));
             }
             if (attempt < 2) {
-                vTaskDelay(pdMS_TO_TICKS(100U << attempt));
+                uint32_t jitter_ms = esp_random() % 100U;
+                vTaskDelay(pdMS_TO_TICKS((100U << attempt) + jitter_ms));
             } else {
                 vTaskDelay(pdMS_TO_TICKS(1000));
+            }
+        }
+        if (batch_failed) {
+            // Recreate the HTTP/TLS handle after an exhausted retry set.
+            esp_http_client_cleanup(client);
+            client = esp_http_client_init(&config);
+            if (client) {
+                esp_http_client_set_header(client, "Content-Type", "application/json");
+                esp_http_client_set_header(client, "Authorization", authorization);
+            } else {
+                ESP_LOGE(TAG, "Could not recreate authenticated telemetry client");
+                break;
             }
         }
     }
