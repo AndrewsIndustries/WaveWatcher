@@ -292,7 +292,7 @@ static bool encode_batch(
             (unsigned long)read_counter(&s_http_accepted_frames),
             (unsigned long)read_counter(&s_espnow_queue_drops),
             (unsigned long)esp_get_free_heap_size(),
-            (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL)))) {
+            (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL))) {
         return false;
     }
 
