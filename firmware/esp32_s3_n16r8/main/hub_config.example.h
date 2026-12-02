@@ -11,7 +11,7 @@
 #define BRIDGE_AP_SSID          "WaveWatcherHub-Setup"
 #define BRIDGE_AP_PASS          ""
 #define BRIDGE_AP_CHANNEL       6
-#define BRIDGE_AP_MAX_CLIENTS   10
+#define BRIDGE_AP_MAX_CLIENTS   3
 
 #define CSI_SAMPLE_HZ           40
 #define CSI_SENSITIVITY_PCT     72

@@ -5,6 +5,7 @@
 #include "esp_log.h"
 #include "esp_system.h"
 #include "lwip/lwip_napt.h"
+#include "lwip/ip4_addr.h"
 #include "hub_config.h"
 #include "hub_settings.h"
 #include "setup_portal.h"
@@ -12,6 +13,45 @@
 
 static const char *TAG = "WIFI_BRIDGE";
 static const hub_settings_t *s_settings;
+
+static uint8_t repeater_subnet_number(void)
+{
+    if (strcmp(HUB_NODE_ID, "wavewatcherhub-node-2") == 0) return 12;
+    if (strcmp(HUB_NODE_ID, "wavewatcherhub-node-3") == 0) return 13;
+    return 11;
+}
+
+static void configure_repeater_ap_subnet(esp_netif_t *ap_netif)
+{
+    if (!ap_netif) return;
+    esp_netif_ip_info_t ip_info = {0};
+    ip_info.ip.addr = ESP_IP4TOADDR(192, 168, repeater_subnet_number(), 1);
+    ip_info.gw.addr = ESP_IP4TOADDR(192, 168, repeater_subnet_number(), 1);
+    ip_info.netmask.addr = ESP_IP4TOADDR(255, 255, 255, 0);
+
+    esp_netif_dhcps_stop(ap_netif);
+    if (esp_netif_set_ip_info(ap_netif, &ip_info) != ESP_OK) {
+        ESP_LOGE(TAG, "Could not configure repeater AP subnet");
+        return;
+    }
+
+    esp_netif_dhcps_start(ap_netif);
+    ESP_LOGI(TAG, "Repeater AP subnet configured as 192.168.%u.1/24",
+             repeater_subnet_number());
+}
+
+static void synchronize_ap_to_upstream_channel(void)
+{
+    uint8_t primary_channel = 0;
+    wifi_second_chan_t second_channel = WIFI_SECOND_CHAN_NONE;
+    if (esp_wifi_get_channel(&primary_channel, &second_channel) == ESP_OK &&
+        primary_channel >= 1) {
+        if (esp_wifi_set_channel(primary_channel, second_channel) == ESP_OK) {
+            ESP_LOGI(TAG, "Repeater SoftAP synchronized to upstream channel %u",
+                     primary_channel);
+        }
+    }
+}
 
 static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
@@ -21,6 +61,8 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
 #if BRIDGE_AP_ENABLED && IP_NAPT
         esp_netif_t *ap_netif = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
         if (ap_netif) {
+            synchronize_ap_to_upstream_channel();
+            configure_repeater_ap_subnet(ap_netif);
             esp_netif_ip_info_t ap_ip;
             esp_netif_get_ip_info(ap_netif, &ap_ip);
             ip_napt_enable(ap_ip.ip.addr, 1);
@@ -60,7 +102,9 @@ void wifi_bridge_init(void)
     ap_cfg.ap.ssid_len = (uint8_t)strlen(s_settings->ap_ssid);
     memcpy(ap_cfg.ap.password, s_settings->ap_password, strlen(s_settings->ap_password));
     ap_cfg.ap.channel = BRIDGE_AP_CHANNEL;
-    ap_cfg.ap.max_connection = BRIDGE_AP_MAX_CLIENTS;
+    ap_cfg.ap.max_connection = BRIDGE_AP_MAX_CLIENTS > 3
+        ? 3
+        : BRIDGE_AP_MAX_CLIENTS;
     ap_cfg.ap.authmode = WIFI_AUTH_WPA2_PSK;
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
