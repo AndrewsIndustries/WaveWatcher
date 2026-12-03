@@ -16,6 +16,7 @@ from host_server.dashboard_server import (
     DashboardServer,
     FrameStore,
     _cross_node_signal_summary,
+    _solve_ftm_triangle,
     firmware_manifest_message,
     validate_frame,
     validate_espnow_packets,
@@ -742,6 +743,20 @@ class DashboardServerTests(unittest.TestCase):
             sample_frame()["subcarriers"],
         )
         self.assertNotIn("_received_monotonic", exported["frames"][0])
+
+    def test_ftm_triangle_coordinate_alignment(self):
+        node_ids = ["wavewatcherhub-node-1", "wavewatcherhub-node-2", "wavewatcherhub-node-3"]
+        distances = {
+            tuple(sorted(("wavewatcherhub-node-1", "wavewatcherhub-node-2"))): {"distance_m": 3.0},
+            tuple(sorted(("wavewatcherhub-node-1", "wavewatcherhub-node-3"))): {"distance_m": 4.0},
+            tuple(sorted(("wavewatcherhub-node-2", "wavewatcherhub-node-3"))): {"distance_m": 5.0},
+        }
+        coordinates = _solve_ftm_triangle(node_ids, distances)
+        self.assertIsNotNone(coordinates)
+        self.assertEqual(coordinates["wavewatcherhub-node-1"], (0.0, 0.0, 0.0))
+        self.assertEqual(coordinates["wavewatcherhub-node-2"], (3.0, 0.0, 0.0))
+        self.assertAlmostEqual(coordinates["wavewatcherhub-node-3"][0], 0.0, places=5)
+        self.assertAlmostEqual(coordinates["wavewatcherhub-node-3"][1], 4.0, places=5)
 
     def test_cross_node_summary_correlates_shared_spikes(self):
         now = datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp()
