@@ -2363,6 +2363,41 @@ const saveRoomConfigButton = document.querySelector("#save-room-config");
 const roomConfigStatus = document.querySelector("#room-config-status");
 const nodeGeometryList = document.querySelector("#node-geometry-list");
 
+async function refreshFtmSweepState() {
+  try {
+    const sweep = await requestJson("/api/spatial/ftm-sweep", {}, 0);
+    const status = document.querySelector("#ftm-sweep-status");
+    const body = document.querySelector("#ftm-sweep-table-body");
+    if (!status || !body) return;
+    body.replaceChildren();
+    const pairs = sweep.pairs || [];
+    if (!pairs.length) {
+      status.textContent = sweep.status === "idle"
+        ? "FTM sweep ready"
+        : "No FTM pair measurements";
+      const row = body.insertRow();
+      addCell(row, "No FTM distances measured", "empty");
+      row.firstChild.colSpan = 6;
+      return;
+    }
+    status.textContent = sweep.status === "complete"
+      ? "FTM sweep complete; coordinates updated"
+      : `FTM sweep ${sweep.status}`;
+    pairs.forEach((pair) => {
+      const row = body.insertRow();
+      addCell(row, pair.initiator_id);
+      addCell(row, pair.responder_id);
+      addCell(row, pair.distance_m == null ? "Pending" : `${pair.distance_m.toFixed(2)} m`);
+      addCell(row, pair.std_dev_m == null ? "Pending" : `±${pair.std_dev_m.toFixed(3)} m`);
+      addCell(row, pair.sample_count ? String(pair.sample_count) : "0");
+      addCell(row, pair.channel ? String(pair.channel) : "Pending");
+    });
+  } catch (error) {
+    const status = document.querySelector("#ftm-sweep-status");
+    if (status) status.textContent = `FTM sweep unavailable: ${error.message}`;
+  }
+}
+
 async function loadSpatialConfiguration() {
   try {
     const response = await fetch("/api/spatial/room-config", {
@@ -2440,6 +2475,30 @@ function renderNodeGeometry(nodes) {
     });
   });
 }
+
+const startFtmSweepButton = document.querySelector("#start-ftm-sweep");
+if (startFtmSweepButton) {
+  startFtmSweepButton.addEventListener("click", async () => {
+    const status = document.querySelector("#ftm-sweep-status");
+    startFtmSweepButton.disabled = true;
+    if (status) status.textContent = "Starting FTM sweep...";
+    try {
+      await requestJson(
+        "/api/spatial/ftm-sweep",
+        { method: "POST", headers: { "Content-Type": "application/json" } },
+        0,
+      );
+      await refreshFtmSweepState();
+    } catch (error) {
+      if (status) status.textContent = `FTM sweep failed: ${error.message}`;
+    } finally {
+      startFtmSweepButton.disabled = false;
+    }
+  });
+}
+
+refreshFtmSweepState();
+window.setInterval(refreshFtmSweepState, 3000);
 
 if (saveRoomConfigButton) {
   saveRoomConfigButton.addEventListener("click", async () => {

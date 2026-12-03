@@ -14,3 +14,5 @@ bool csi_radar_handle_sync_beacon(
     size_t packet_length);
 
 uint32_t csi_radar_sync_sequence(void);
+void csi_radar_pause(void);
+void csi_radar_resume(void);

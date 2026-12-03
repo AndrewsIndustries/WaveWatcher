@@ -13,6 +13,7 @@ extern "C" {
     void node_coordinator_init(void);
     void hub_bluetooth_init(void);
     void node_ota_start(void);
+    void node_ftm_init(void);
 }
 
 static const char *TAG = "WAVEWATCHER_HUB";
@@ -50,6 +51,7 @@ extern "C" void app_main(void)
     // 3. Start ESP-NOW discovery and Bluetooth control
     node_coordinator_init();
     hub_bluetooth_init();
+    node_ftm_init();
 
     confirm_running_image();
     node_ota_start();

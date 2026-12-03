@@ -90,6 +90,7 @@ static volatile uint32_t s_http_failures;
 static volatile uint32_t s_http_accepted_frames;
 static volatile uint32_t s_espnow_queue_drops;
 static uint32_t s_boot_id;
+static volatile bool s_ftm_active;
 
 static inline void IRAM_ATTR increment_counter(volatile uint32_t *counter)
 {
@@ -368,6 +369,7 @@ static bool encode_batch(
 
 static void IRAM_ATTR wifi_csi_rx_cb(void *ctx, wifi_csi_info_t *info)
 {
+    if (__atomic_load_n(&s_ftm_active, __ATOMIC_RELAXED)) return;
     if (!info || !info->buf || info->len < CSI_SUBCARRIER_BINS * 2) {
         return;
     }
@@ -407,6 +409,16 @@ static bool pop_csi_capture(csi_capture_t *capture)
         (ring->read_index + 1U) % CSI_RING_BUFFER_SIZE;
     portEXIT_CRITICAL(&ring->spinlock);
     return true;
+}
+
+void csi_radar_pause(void)
+{
+    __atomic_store_n(&s_ftm_active, true, __ATOMIC_RELAXED);
+}
+
+void csi_radar_resume(void)
+{
+    __atomic_store_n(&s_ftm_active, false, __ATOMIC_RELAXED);
 }
 
 static csi_frame_t process_csi_capture(const csi_capture_t *capture)

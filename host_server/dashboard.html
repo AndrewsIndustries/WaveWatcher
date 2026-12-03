@@ -277,6 +277,27 @@
         <div id="node-geometry-list" class="node-geometry-list" aria-live="polite">
           <p class="metric-note">Load node coordinates...</p>
         </div>
+        <div class="calibration-controls">
+          <button id="start-ftm-sweep" class="connect-button" type="button">
+            Auto-Measure Node Distances (802.11mc FTM)
+          </button>
+          <p id="ftm-sweep-status" class="metric-note" role="status">
+            FTM sweep ready
+          </p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Initiator</th><th>Responder</th><th>Distance</th>
+                  <th>Std dev</th><th>Samples</th><th>Channel</th>
+                </tr>
+              </thead>
+              <tbody id="ftm-sweep-table-body">
+                <tr><td colspan="6" class="empty">No FTM distances measured</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
       </article>
     </section>
     </details>

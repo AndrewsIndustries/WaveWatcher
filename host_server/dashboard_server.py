@@ -154,6 +154,31 @@ def extract_esp_firmware_version(image):
     return version
 
 
+def _solve_ftm_triangle(node_ids, distances):
+    if len(node_ids) != 3:
+        return None
+    node_ids = sorted(node_ids)
+    first, second, third = node_ids
+    d12 = distances.get(tuple(sorted((first, second))))
+    d13 = distances.get(tuple(sorted((first, third))))
+    d23 = distances.get(tuple(sorted((second, third))))
+    if d12 is None or d13 is None or d23 is None:
+        return None
+    d12 = d12["distance_m"]
+    d13 = d13["distance_m"]
+    d23 = d23["distance_m"]
+    if d12 <= 0 or d13 <= 0 or d23 <= 0:
+        return None
+    x_third = (d13 * d13 - d23 * d23 + d12 * d12) / (2 * d12)
+    y_squared = d13 * d13 - x_third * x_third
+    y_third = math.sqrt(max(0.0, y_squared))
+    return {
+        first: (0.0, 0.0, 0.0),
+        second: (d12, 0.0, 0.0),
+        third: (x_third, y_third, 0.0),
+    }
+
+
 def _finite_number(value):
     if not isinstance(value, (int, float)) or isinstance(value, bool):
         return False
@@ -743,6 +768,21 @@ class FrameStore:
                 "node_id TEXT PRIMARY KEY, baseline_subcarrier_amplitudes TEXT, "
                 "baseline_subcarrier_phases TEXT, baseline_variance REAL, "
                 "updated_at TEXT NOT NULL)"
+            )
+            self._database.execute(
+                "CREATE TABLE IF NOT EXISTS ftm_node_macs ("
+                "node_id TEXT PRIMARY KEY, ap_mac TEXT NOT NULL, "
+                "sta_mac TEXT NOT NULL, channel INTEGER NOT NULL, "
+                "updated_at TEXT NOT NULL)"
+            )
+            self._database.execute(
+                "CREATE TABLE IF NOT EXISTS ftm_distances ("
+                "initiator_id TEXT NOT NULL, responder_id TEXT NOT NULL, "
+                "responder_mac TEXT NOT NULL, distance_m REAL NOT NULL, "
+                "std_dev_m REAL NOT NULL, rtt_ns INTEGER NOT NULL, "
+                "sample_count INTEGER NOT NULL, channel INTEGER NOT NULL, "
+                "updated_at TEXT NOT NULL, "
+                "PRIMARY KEY(initiator_id, responder_id))"
             )
             capture_columns = {
                 row[1]
@@ -1370,6 +1410,91 @@ class FrameStore:
                 self._database.commit()
                 return {"node_id": node_id, "x_m": x_m, "y_m": y_m, "z_m": z_m}
 
+    def set_ftm_node_macs(self, node_id, ap_mac, sta_mac, channel):
+        if not NODE_ID_PATTERN.fullmatch(node_id):
+            raise ValueError("node_id is invalid")
+        if not MAC_PATTERN.fullmatch(ap_mac) or not MAC_PATTERN.fullmatch(sta_mac):
+            raise ValueError("MAC addresses are invalid")
+        if type(channel) is not int or not 1 <= channel <= 165:
+            raise ValueError("channel is invalid")
+        with self._lock:
+            if self._database:
+                self._database.execute(
+                    "INSERT INTO ftm_node_macs(node_id, ap_mac, sta_mac, channel, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?) ON CONFLICT(node_id) DO UPDATE SET "
+                    "ap_mac=excluded.ap_mac, sta_mac=excluded.sta_mac, "
+                    "channel=excluded.channel, updated_at=excluded.updated_at",
+                    (node_id, ap_mac.upper(), sta_mac.upper(), channel,
+                     datetime.now(timezone.utc).isoformat(timespec="seconds")),
+                )
+                self._database.commit()
+
+    def ftm_node_macs(self):
+        with self._lock:
+            if not self._database:
+                return {}
+            rows = self._database.execute(
+                "SELECT node_id, ap_mac, sta_mac, channel FROM ftm_node_macs"
+            ).fetchall()
+            return {
+                row[0]: {"ap_mac": row[1], "sta_mac": row[2], "channel": row[3]}
+                for row in rows
+            }
+
+    def record_ftm_distance(self, report):
+        initiator_id = report["initiator_id"]
+        responder_id = report["responder_id"]
+        with self._lock:
+            if self._database:
+                self._database.execute(
+                    "INSERT INTO ftm_distances("
+                    "initiator_id, responder_id, responder_mac, distance_m, "
+                    "std_dev_m, rtt_ns, sample_count, channel, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(initiator_id, responder_id) DO UPDATE SET "
+                    "responder_mac=excluded.responder_mac, "
+                    "distance_m=excluded.distance_m, std_dev_m=excluded.std_dev_m, "
+                    "rtt_ns=excluded.rtt_ns, sample_count=excluded.sample_count, "
+                    "channel=excluded.channel, updated_at=excluded.updated_at",
+                    (
+                        initiator_id,
+                        responder_id,
+                        report["responder_mac"].upper(),
+                        report["distance_m"],
+                        report["std_dev_m"],
+                        report["rtt_ns"],
+                        report["sample_count"],
+                        report["channel"],
+                        datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    ),
+                )
+                self._database.commit()
+
+    def ftm_distances(self):
+        with self._lock:
+            if not self._database:
+                return {}
+            rows = self._database.execute(
+                "SELECT initiator_id, responder_id, responder_mac, distance_m, "
+                "std_dev_m, rtt_ns, sample_count, channel, updated_at "
+                "FROM ftm_distances"
+            ).fetchall()
+            result = {}
+            for row in rows:
+                key = tuple(sorted((row[0], row[1])))
+                result[key] = {
+                    "initiator_id": row[0],
+                    "responder_id": row[1],
+                    "responder_mac": row[2],
+                    "distance_m": row[3],
+                    "std_dev_m": row[4],
+                    "rtt_ns": row[5],
+                    "sample_count": row[6],
+                    "channel": row[7],
+                    "updated_at": row[8],
+                }
+            return result
+
     def get_node_geometry(self, node_id=None):
         with self._lock:
             if self._database:
@@ -1743,7 +1868,100 @@ class DashboardServer(ThreadingHTTPServer):
         self.tls_context = tls_context
         self.network_calibration_lock = threading.RLock()
         self.network_calibration = None
+        self.ftm_sweep_lock = threading.RLock()
+        self.ftm_sweep = None
         super().__init__(address, DashboardHandler)
+
+    def start_ftm_sweep(self):
+        state = self.frame_store.snapshot()
+        participants = sorted(
+            node["rx_node_id"] for node in state["nodes"] if node["online"]
+        )
+        if len(participants) != 3:
+            raise ValueError("Exactly three online nodes are required")
+        macs = self.frame_store.ftm_node_macs()
+        missing = [node_id for node_id in participants if node_id not in macs]
+        if missing:
+            raise RuntimeError(
+                "FTM node MAC registration is missing: " + ", ".join(missing)
+            )
+        pairs = []
+        for left_index, left_id in enumerate(participants):
+            for right_id in participants[left_index + 1:]:
+                mac = macs[right_id]["ap_mac"]
+                channel = macs[right_id]["channel"]
+                pairs.append({
+                    "initiator_id": left_id,
+                    "responder_id": right_id,
+                    "target_mac": mac,
+                    "channel": channel,
+                    "distance_m": None,
+                    "std_dev_m": None,
+                    "sample_count": 0,
+                })
+        with self.ftm_sweep_lock:
+            session_id = secrets.token_hex(8)
+            self.ftm_sweep = {
+                "session_id": session_id,
+                "pairs": pairs,
+                "started_at": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                "status": "running",
+            }
+        return dict(self.ftm_sweep)
+
+    def ftm_sweep_node_command(self, node_id):
+        with self.ftm_sweep_lock:
+            sweep = self.ftm_sweep
+            if not sweep or sweep["status"] != "running":
+                return None
+            for pair in sweep["pairs"]:
+                if pair["initiator_id"] != node_id or pair["distance_m"] is not None:
+                    continue
+                return {
+                    "initiator": True,
+                    "responder_id": pair["responder_id"],
+                    "target_mac": pair["target_mac"],
+                    "channel": pair["channel"],
+                }
+        return None
+
+    def record_ftm_report(self, report):
+        with self.ftm_sweep_lock:
+            sweep = self.ftm_sweep
+            if not sweep:
+                raise LookupError("No FTM sweep is active")
+            for pair in sweep["pairs"]:
+                if (
+                    pair["initiator_id"] == report["initiator_id"]
+                    and pair["responder_id"] == report["responder_id"]
+                ):
+                    pair["distance_m"] = report["distance_m"]
+                    pair["std_dev_m"] = report["std_dev_m"]
+                    pair["sample_count"] = report["sample_count"]
+                    break
+            else:
+                raise LookupError("FTM pair is not part of the active sweep")
+            report["channel"] = report.get("channel", pair["channel"])
+            if all(item["distance_m"] is not None for item in sweep["pairs"]):
+                sweep["status"] = "complete"
+                distances = {}
+                node_ids = set()
+                for item in sweep["pairs"]:
+                    key = tuple(sorted((item["initiator_id"], item["responder_id"])))
+                    distances[key] = item
+                    node_ids.update(key)
+                coordinates = _solve_ftm_triangle(sorted(node_ids), distances)
+                if coordinates:
+                    for node_id, (x_m, y_m, z_m) in coordinates.items():
+                        self.frame_store.set_node_geometry(node_id, x_m, y_m, z_m)
+        self.frame_store.record_ftm_distance(report)
+        return sweep
+
+    def ftm_sweep_public_state(self):
+        with self.ftm_sweep_lock:
+            if not self.ftm_sweep:
+                return {"status": "idle", "pairs": []}
+            return dict(self.ftm_sweep)
 
     def process_request_thread(self, request, client_address):
         if self.tls_context is not None:
@@ -2951,6 +3169,107 @@ class DashboardHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if path == "/api/spatial/ftm-sweep":
+            self._send_json(
+                HTTPStatus.OK,
+                self.server.ftm_sweep_public_state(),
+            )
+            return
+
+        if path == "/api/spatial/ftm-node":
+            payload = self._read_json_body(4096)
+            if payload is None:
+                return
+            node_id = payload.get("node_id")
+            ap_mac = payload.get("ap_mac")
+            sta_mac = payload.get("sta_mac")
+            channel = payload.get("channel")
+            if (
+                not isinstance(node_id, str)
+                or not NODE_ID_PATTERN.fullmatch(node_id)
+                or not self._is_authenticated_node(node_id)
+            ):
+                self._send_json(
+                    HTTPStatus.UNAUTHORIZED,
+                    {"error": "Node credentials are invalid"},
+                )
+                return
+            if not isinstance(ap_mac, str) or not MAC_PATTERN.fullmatch(ap_mac):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "ap_mac is invalid"})
+                return
+            if not isinstance(sta_mac, str) or not MAC_PATTERN.fullmatch(sta_mac):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "sta_mac is invalid"})
+                return
+            if type(channel) is not int or not 1 <= channel <= 165:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "channel is invalid"})
+                return
+            try:
+                self.server.frame_store.set_ftm_node_macs(
+                    node_id, ap_mac, sta_mac, channel
+                )
+            except (ValueError, RuntimeError) as error:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+                return
+            self._send_json(HTTPStatus.ACCEPTED, {"status": "registered"})
+            return
+
+        if path == "/api/spatial/ftm-report":
+            payload = self._read_json_body(4096)
+            if payload is None:
+                return
+            initiator_id = payload.get("initiator_id")
+            responder_id = payload.get("responder_id")
+            responder_mac = payload.get("responder_mac")
+            distance_m = payload.get("distance_m")
+            std_dev_m = payload.get("std_dev_m")
+            rtt_ns = payload.get("rtt_ns")
+            sample_count = payload.get("sample_count")
+            channel = payload.get("channel")
+            if (
+                not isinstance(initiator_id, str)
+                or not NODE_ID_PATTERN.fullmatch(initiator_id)
+                or not self._is_authenticated_node(initiator_id)
+            ):
+                self._send_json(
+                    HTTPStatus.UNAUTHORIZED,
+                    {"error": "Node credentials are invalid"},
+                )
+                return
+            if (
+                not isinstance(responder_id, str)
+                or not NODE_ID_PATTERN.fullmatch(responder_id)
+                or not isinstance(responder_mac, str)
+                or not MAC_PATTERN.fullmatch(responder_mac)
+                or not isinstance(distance_m, (int, float))
+                or distance_m <= 0
+                or not isinstance(std_dev_m, (int, float))
+                or std_dev_m < 0
+                or type(rtt_ns) is not int
+                or rtt_ns < 0
+                or type(sample_count) is not int
+                or sample_count < 1
+                or type(channel) is not int
+                or not 1 <= channel <= 165
+            ):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "FTM report is invalid"})
+                return
+            try:
+                sweep = self.server.record_ftm_report({
+                    "initiator_id": initiator_id,
+                    "responder_id": responder_id,
+                    "responder_mac": responder_mac,
+                    "distance_m": float(distance_m),
+                    "std_dev_m": float(std_dev_m),
+                    "rtt_ns": rtt_ns,
+                    "sample_count": sample_count,
+                    "channel": channel,
+                })
+            except LookupError as error:
+                self._send_json(HTTPStatus.CONFLICT, {"error": str(error)})
+                return
+            self._send_json(HTTPStatus.ACCEPTED, sweep)
+            return
+
         if path == "/api/spatial/room-config":
             if self.server.require_tls_for_ingest and not self.server.tls_enabled:
                 self._send_json(
@@ -2960,6 +3279,50 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return
             room_config = self.server.frame_store.get_room_config()
             self._send_json(HTTPStatus.OK, {"room_config": room_config})
+            return
+
+        if path == "/api/spatial/ftm-sweep/node":
+            try:
+                query = parse_qs(
+                    parsed_url.query,
+                    keep_blank_values=True,
+                    strict_parsing=True,
+                )
+                node_ids = query.get("node_id", [])
+            except ValueError:
+                node_ids = []
+            if (
+                len(node_ids) != 1
+                or not NODE_ID_PATTERN.fullmatch(node_ids[0])
+                or not self._is_authenticated_node(node_ids[0])
+            ):
+                self._send_json(
+                    HTTPStatus.UNAUTHORIZED,
+                    {"error": "Node credentials are invalid"},
+                )
+                return
+            command = self.server.ftm_sweep_node_command(node_ids[0])
+            if command is None:
+                self.send_response(HTTPStatus.NO_CONTENT)
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return
+            self._send_json(HTTPStatus.OK, command)
+            return
+
+        if path == "/api/spatial/ftm-sweep":
+            if not self.server.tls_enabled or not self._is_same_origin_request():
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"error": "FTM sweep requires same-origin HTTPS"},
+                )
+                return
+            try:
+                sweep = self.server.start_ftm_sweep()
+            except (ValueError, RuntimeError) as error:
+                self._send_json(HTTPStatus.CONFLICT, {"error": str(error)})
+                return
+            self._send_json(HTTPStatus.ACCEPTED, sweep)
             return
 
         if path == "/api/spatial/node-geometry":
