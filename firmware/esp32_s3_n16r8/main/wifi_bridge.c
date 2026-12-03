@@ -98,7 +98,18 @@ void wifi_bridge_init(void)
            strlen(s_settings->uplink_password));
 
     wifi_config_t ap_cfg = {0};
-    memcpy(ap_cfg.ap.ssid, s_settings->ap_ssid, strlen(s_settings->ap_ssid));
+    char ftm_ssid[33];
+    int ftm_ssid_length = snprintf(
+        ftm_ssid,
+        sizeof(ftm_ssid),
+        "WWH_FTM_%s",
+        HUB_NODE_ID);
+    const char *ap_ssid = s_settings->ap_ssid;
+    if (ftm_ssid_length > 0 &&
+        (size_t)ftm_ssid_length < sizeof(ftm_ssid)) {
+        ap_ssid = ftm_ssid;
+    }
+    memcpy(ap_cfg.ap.ssid, ap_ssid, strlen(ap_ssid));
     ap_cfg.ap.ssid_len = (uint8_t)strlen(s_settings->ap_ssid);
     memcpy(ap_cfg.ap.password, s_settings->ap_password, strlen(s_settings->ap_password));
     ap_cfg.ap.channel = BRIDGE_AP_CHANNEL;
@@ -106,6 +117,7 @@ void wifi_bridge_init(void)
         ? 3
         : BRIDGE_AP_MAX_CLIENTS;
     ap_cfg.ap.authmode = WIFI_AUTH_WPA2_PSK;
+    ap_cfg.ap.ftm_responder = true;
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta_cfg));
